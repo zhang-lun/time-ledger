@@ -50,7 +50,7 @@ public sealed class TrackingRepository
         }
 
         // 新建 app
-        var displayName = DeriveDisplayName(productName, fileDescription, exeName);
+        var displayName = DeriveDisplayName(exePath, productName, fileDescription, exeName);
         long newAppId;
         using (var insApp = conn.CreateCommand())
         {
@@ -90,7 +90,7 @@ public sealed class TrackingRepository
         return (newExeId, newAppId, TrackMode.Default, displayName);
     }
 
-    /// <summary>列出某跟踪策略下的应用及其历史累计前台/后台时长(白名单/黑名单页用)。</summary>
+    /// <summary>列出某跟踪策略下的应用及其历史累计前台/后台时长(黑名单页用)。</summary>
     public IReadOnlyList<(long AppId, string DisplayName, long Foreground, long Background, string? ExePath)> GetAppsWithCumulative(TrackMode mode)
     {
         using var conn = _db.OpenConnection();
@@ -116,47 +116,265 @@ public sealed class TrackingRepository
         return list;
     }
 
-    /// <summary>写入一条已结束的使用会话。</summary>
-    public long InsertSession(UsageSession session)
+    /// <summary>
+    /// 关注(白名单)应用列表。前台/累计拆成"排除本次运行"(ExclRun)与"本次运行"(CurRun)两部分:
+    /// 展示端用 ExclRun + max(内存本次, CurRun) 计算总量——运行中靠内存平滑跳秒,程序退出后靠已落库的
+    /// CurRun 兜底,避免内存清空后总量回退。并返回最近使用时间戳(usage_stat.updated_at 最大值)。
+    /// </summary>
+    public IReadOnlyList<(long AppId, string DisplayName, long ForegroundExclRun, long TotalExclRun, long ForegroundCurRun, long TotalCurRun, string? ExePath, long LastUsed)> GetWhitelistRows(long runStart)
     {
         using var conn = _db.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            INSERT INTO usage_session
-                (executable_id, window_title, start_ts, end_ts, active_seconds, idle_seconds, run_start)
-            VALUES ($exe, $title, $start, $end, $active, $idle, $run);
-            SELECT last_insert_rowid();
+            SELECT a.id, a.display_name,
+                   COALESCE(SUM(CASE WHEN u.run_start <> $run THEN u.foreground_seconds ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN u.run_start <> $run THEN u.foreground_seconds + u.background_seconds ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN u.run_start =  $run THEN u.foreground_seconds ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN u.run_start =  $run THEN u.foreground_seconds + u.background_seconds ELSE 0 END), 0),
+                   MAX(e.exe_path),
+                   COALESCE(MAX(u.updated_at), 0)
+            FROM   app a
+            LEFT JOIN executable e ON e.app_id = a.id
+            LEFT JOIN usage_stat u ON u.executable_id = e.id
+            WHERE  a.track_mode = 'ALWAYS'
+            GROUP  BY a.id;
             """;
-        cmd.Parameters.AddWithValue("$exe", session.ExecutableId);
-        cmd.Parameters.AddWithValue("$title", (object?)session.WindowTitle ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("$start", session.StartTs);
-        cmd.Parameters.AddWithValue("$end", (object?)session.EndTs ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("$active", session.ActiveSeconds);
-        cmd.Parameters.AddWithValue("$idle", session.IdleSeconds);
-        cmd.Parameters.AddWithValue("$run", session.RunStart);
-        return (long)cmd.ExecuteScalar()!;
+        cmd.Parameters.AddWithValue("$run", runStart);
+        var list = new List<(long, string, long, long, long, long, string?, long)>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            list.Add((reader.GetInt64(0), reader.GetString(1), reader.GetInt64(2), reader.GetInt64(3),
+                reader.GetInt64(4), reader.GetInt64(5),
+                reader.IsDBNull(6) ? null : reader.GetString(6), reader.GetInt64(7)));
+        return list;
     }
 
-    /// <summary>累加某个可执行文件在本次运行的前台/后台时长(增量 UPSERT)。</summary>
-    public void AddUsage(long executableId, long runStart, long foregroundDelta, long backgroundDelta)
+    /// <summary>读取某个应用的详情(聚合 app + 代表性 executable + 用量),供详情面板展示。</summary>
+    public AppDetails? GetAppDetails(long appId)
     {
-        if (foregroundDelta == 0 && backgroundDelta == 0) return;
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        // 选最小 id 的 executable 作为代表(与改绑/迁移逻辑一致),用量在子查询里聚合全部 executable。
+        cmd.CommandText = """
+            SELECT a.id, a.display_name, a.track_mode, a.created_at,
+                   e.exe_name, e.exe_path, e.file_description, e.company, e.product_name,
+                   e.fingerprint, COALESCE(e.first_seen, 0), COALESCE(e.last_seen, 0),
+                   (SELECT COALESCE(SUM(u.foreground_seconds), 0)
+                    FROM usage_stat u JOIN executable ex ON ex.id = u.executable_id
+                    WHERE ex.app_id = a.id),
+                   (SELECT COALESCE(SUM(u.background_seconds), 0)
+                    FROM usage_stat u JOIN executable ex ON ex.id = u.executable_id
+                    WHERE ex.app_id = a.id)
+            FROM   app a
+            LEFT JOIN executable e ON e.id = (SELECT MIN(id) FROM executable WHERE app_id = a.id)
+            WHERE  a.id = $id;
+            """;
+        cmd.Parameters.AddWithValue("$id", appId);
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read()) return null;
+
+        return new AppDetails(
+            reader.GetInt64(0),
+            reader.GetString(1),
+            ParseTrackMode(reader.GetString(2)),
+            reader.IsDBNull(4) ? null : reader.GetString(4),
+            reader.IsDBNull(5) ? null : reader.GetString(5),
+            reader.IsDBNull(6) ? null : reader.GetString(6),
+            reader.IsDBNull(7) ? null : reader.GetString(7),
+            reader.IsDBNull(8) ? null : reader.GetString(8),
+            reader.IsDBNull(9) ? null : reader.GetString(9),
+            reader.GetInt64(10),
+            reader.GetInt64(11),
+            reader.GetInt64(3),
+            reader.GetInt64(12),
+            reader.GetInt64(13));
+    }
+
+    /// <summary>
+    /// 取与时间窗 [fromTs, toTs) 有重叠的使用段(详情/时间轴页用),按应用、起始时间排序。
+    /// 段在采集端已按分钟分段、跨零点断开,所以同一段不会横跨多天。
+    /// </summary>
+    public IReadOnlyList<SegmentRow> GetSegmentsInRange(long fromTs, long toTs)
+    {
         using var conn = _db.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            INSERT INTO usage_stat (executable_id, run_start, foreground_seconds, background_seconds, updated_at)
-            VALUES ($exe, $run, $fg, $bg, $now)
-            ON CONFLICT(executable_id, run_start) DO UPDATE SET
-                foreground_seconds = foreground_seconds + excluded.foreground_seconds,
-                background_seconds = background_seconds + excluded.background_seconds,
-                updated_at         = excluded.updated_at;
+            SELECT a.id, a.display_name, e.exe_path, s.start_ts, s.end_ts, s.fg_seconds, s.bg_seconds
+            FROM   usage_segment s
+            JOIN   executable e ON e.id = s.executable_id
+            JOIN   app a        ON a.id = e.app_id
+            WHERE  s.start_ts < $to AND s.end_ts > $from
+            ORDER  BY a.id, s.start_ts;
             """;
-        cmd.Parameters.AddWithValue("$exe", executableId);
-        cmd.Parameters.AddWithValue("$run", runStart);
-        cmd.Parameters.AddWithValue("$fg", foregroundDelta);
-        cmd.Parameters.AddWithValue("$bg", backgroundDelta);
-        cmd.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        cmd.Parameters.AddWithValue("$from", fromTs);
+        cmd.Parameters.AddWithValue("$to", toTs);
+        var list = new List<SegmentRow>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            list.Add(new SegmentRow(
+                reader.GetInt64(0), reader.GetString(1),
+                reader.IsDBNull(2) ? null : reader.GetString(2),
+                reader.GetInt64(3), reader.GetInt64(4), reader.GetInt64(5), reader.GetInt64(6)));
+        return list;
+    }
+
+    /// <summary>某应用最近 N 个有使用的本地日期的合计时长(单应用按天页用),日期降序。</summary>
+    public IReadOnlyList<DailyTotal> GetDailyTotals(long appId, int days)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        // 按本地时区把段起始归到日期;段已跨零点断开,start 的日期即归属日。
+        cmd.CommandText = """
+            SELECT date(s.start_ts, 'unixepoch', 'localtime') AS d,
+                   SUM(s.fg_seconds + s.bg_seconds)           AS total
+            FROM   usage_segment s
+            JOIN   executable e ON e.id = s.executable_id
+            WHERE  e.app_id = $app
+            GROUP  BY d
+            ORDER  BY d DESC
+            LIMIT  $days;
+            """;
+        cmd.Parameters.AddWithValue("$app", appId);
+        cmd.Parameters.AddWithValue("$days", days);
+        var list = new List<DailyTotal>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            list.Add(new DailyTotal(reader.GetString(0), reader.GetInt64(1)));
+        return list;
+    }
+
+
+    /// <summary>
+    /// UPSERT 一段「打开中的使用段」(见 docs/DESIGN.md §12)。
+    /// dbId == 0 表示首次插入(返回新行 id);否则按 id 更新 end_ts 与秒数。
+    /// uuid 在段创建时生成,保证全局唯一以支撑导入/合并去重。
+    /// </summary>
+    public long UpsertSegment(
+        long dbId, string uuid, long executableId, long runStart,
+        long startTs, long endTs, long fgSeconds, long bgSeconds, string deviceId)
+    {
+        using var conn = _db.OpenConnection();
+        if (dbId == 0)
+        {
+            using var ins = conn.CreateCommand();
+            ins.CommandText = """
+                INSERT INTO usage_segment
+                    (uuid, executable_id, run_start, start_ts, end_ts, fg_seconds, bg_seconds, device_id, synthetic)
+                VALUES ($uuid, $exe, $run, $start, $end, $fg, $bg, $dev, 0);
+                SELECT last_insert_rowid();
+                """;
+            ins.Parameters.AddWithValue("$uuid", uuid);
+            ins.Parameters.AddWithValue("$exe", executableId);
+            ins.Parameters.AddWithValue("$run", runStart);
+            ins.Parameters.AddWithValue("$start", startTs);
+            ins.Parameters.AddWithValue("$end", endTs);
+            ins.Parameters.AddWithValue("$fg", fgSeconds);
+            ins.Parameters.AddWithValue("$bg", bgSeconds);
+            ins.Parameters.AddWithValue("$dev", deviceId);
+            return (long)ins.ExecuteScalar()!;
+        }
+
+        using var upd = conn.CreateCommand();
+        upd.CommandText = """
+            UPDATE usage_segment
+            SET    end_ts = $end, fg_seconds = $fg, bg_seconds = $bg
+            WHERE  id = $id;
+            """;
+        upd.Parameters.AddWithValue("$end", endTs);
+        upd.Parameters.AddWithValue("$fg", fgSeconds);
+        upd.Parameters.AddWithValue("$bg", bgSeconds);
+        upd.Parameters.AddWithValue("$id", dbId);
+        upd.ExecuteNonQuery();
+        return dbId;
+    }
+
+    /// <summary>
+    /// 合并重叠/相邻的使用段(同一可执行文件、同一设备)。
+    /// 触发场景:采集进程重启(reboot/更新/调试)会让同一程序在相邻时间各产生一段,
+    /// 它们之间没有"完整空闲分钟",按段规则应属同一段。合并标准:后段 start ≤ 前段 end。
+    /// 合并时累加前台/后台秒、取较大 end、保留较小 id、删除被吸收的段。幂等。
+    /// </summary>
+    public int MergeOverlappingSegments()
+    {
+        using var conn = _db.OpenConnection();
+        using var tx = conn.BeginTransaction();
+
+        var rows = new List<(long Id, long ExeId, string Dev, long Start, long End, long Fg, long Bg)>();
+        using (var sel = conn.CreateCommand())
+        {
+            sel.Transaction = tx;
+            sel.CommandText = """
+                SELECT id, executable_id, device_id, start_ts, end_ts, fg_seconds, bg_seconds
+                FROM   usage_segment
+                ORDER  BY executable_id, device_id, start_ts, id;
+                """;
+            using var reader = sel.ExecuteReader();
+            while (reader.Read())
+                rows.Add((reader.GetInt64(0), reader.GetInt64(1), reader.GetString(2),
+                    reader.GetInt64(3), reader.GetInt64(4), reader.GetInt64(5), reader.GetInt64(6)));
+        }
+
+        var toDelete = new List<long>();
+        var toUpdate = new List<(long Id, long End, long Fg, long Bg)>();
+
+        int i = 0;
+        while (i < rows.Count)
+        {
+            var head = rows[i];
+            long end = head.End, fg = head.Fg, bg = head.Bg;
+            int j = i + 1;
+            while (j < rows.Count
+                   && rows[j].ExeId == head.ExeId
+                   && rows[j].Dev == head.Dev
+                   && rows[j].Start <= end)          // 无完整空闲分钟 → 同段
+            {
+                end = Math.Max(end, rows[j].End);
+                fg += rows[j].Fg;
+                bg += rows[j].Bg;
+                toDelete.Add(rows[j].Id);
+                j++;
+            }
+            if (j > i + 1)
+                toUpdate.Add((head.Id, end, fg, bg));
+            i = j;
+        }
+
+        foreach (var u in toUpdate)
+        {
+            using var upd = conn.CreateCommand();
+            upd.Transaction = tx;
+            upd.CommandText = "UPDATE usage_segment SET end_ts=$e, fg_seconds=$fg, bg_seconds=$bg WHERE id=$id;";
+            upd.Parameters.AddWithValue("$e", u.End);
+            upd.Parameters.AddWithValue("$fg", u.Fg);
+            upd.Parameters.AddWithValue("$bg", u.Bg);
+            upd.Parameters.AddWithValue("$id", u.Id);
+            upd.ExecuteNonQuery();
+        }
+        foreach (var id in toDelete)
+        {
+            using var del = conn.CreateCommand();
+            del.Transaction = tx;
+            del.CommandText = "DELETE FROM usage_segment WHERE id=$id;";
+            del.Parameters.AddWithValue("$id", id);
+            del.ExecuteNonQuery();
+        }
+
+        tx.Commit();
+        return toDelete.Count;
+    }
+
+    /// <summary>读取一个持久化的本机设备标识(用于段溯源/合并);不存在则生成并保存。</summary>
+    public string GetOrCreateDeviceId()
+    {
+        var existing = GetSetting("device_id");
+        if (!string.IsNullOrWhiteSpace(existing)) return existing!;
+        var id = Guid.NewGuid().ToString("N");
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "INSERT INTO setting(key,value) VALUES('device_id',$v) ON CONFLICT(key) DO UPDATE SET value=excluded.value;";
+        cmd.Parameters.AddWithValue("$v", id);
         cmd.ExecuteNonQuery();
+        return id;
     }
 
     /// <summary>将某个应用置为白名单(启动器模式使用)。</summary>
@@ -168,6 +386,81 @@ public sealed class TrackingRepository
         cmd.Parameters.AddWithValue("$mode", mode.ToString().ToUpperInvariant());
         cmd.Parameters.AddWithValue("$id", appId);
         cmd.ExecuteNonQuery();
+    }
+
+    /// <summary>修改逻辑应用的显示名(仅改 app.display_name,不影响指纹匹配与已有统计)。</summary>
+    public void RenameApp(long appId, string displayName)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE app SET display_name = $name WHERE id = $id;";
+        cmd.Parameters.AddWithValue("$name", displayName);
+        cmd.Parameters.AddWithValue("$id", appId);
+        cmd.ExecuteNonQuery();
+    }
+
+    /// <summary>
+    /// 改绑某个应用的可执行文件路径(MOD 换目录后手动修正):
+    /// 更新代表性 executable 的路径、文件名、指纹及版本元数据,保留 executable_id 不变以
+    /// 沿用全部历史统计。指纹与新路径绑定,后续采集/启动均按新路径识别为同一应用。
+    /// </summary>
+    public RetargetResult RetargetApp(
+        long appId, string newPath, string fingerprint, string exeName,
+        string? fileDescription, string? company, string? productName)
+    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        using var conn = _db.OpenConnection();
+        using var tx = conn.BeginTransaction();
+
+        // 选取该 app 的代表性可执行文件(最小 id);一对一模型下即唯一那条。
+        long exeId;
+        using (var find = conn.CreateCommand())
+        {
+            find.Transaction = tx;
+            find.CommandText = "SELECT MIN(id) FROM executable WHERE app_id = $app;";
+            find.Parameters.AddWithValue("$app", appId);
+            var res = find.ExecuteScalar();
+            if (res is null || res is DBNull) return RetargetResult.NoExecutable;
+            exeId = (long)res;
+        }
+
+        // 新指纹若已被"其它"可执行文件占用(目标程序已被另一应用统计),拒绝以免破坏唯一约束。
+        using (var dup = conn.CreateCommand())
+        {
+            dup.Transaction = tx;
+            dup.CommandText = "SELECT 1 FROM executable WHERE fingerprint = $fp AND id <> $id LIMIT 1;";
+            dup.Parameters.AddWithValue("$fp", fingerprint);
+            dup.Parameters.AddWithValue("$id", exeId);
+            if (dup.ExecuteScalar() is not null) return RetargetResult.FingerprintConflict;
+        }
+
+        using (var upd = conn.CreateCommand())
+        {
+            upd.Transaction = tx;
+            upd.CommandText = """
+                UPDATE executable SET
+                    exe_path         = $path,
+                    exe_name         = $name,
+                    fingerprint      = $fp,
+                    file_description = $desc,
+                    company          = $company,
+                    product_name     = $product,
+                    last_seen        = $now
+                WHERE id = $id;
+                """;
+            upd.Parameters.AddWithValue("$path", newPath);
+            upd.Parameters.AddWithValue("$name", exeName);
+            upd.Parameters.AddWithValue("$fp", fingerprint);
+            upd.Parameters.AddWithValue("$desc", (object?)fileDescription ?? DBNull.Value);
+            upd.Parameters.AddWithValue("$company", (object?)company ?? DBNull.Value);
+            upd.Parameters.AddWithValue("$product", (object?)productName ?? DBNull.Value);
+            upd.Parameters.AddWithValue("$now", now);
+            upd.Parameters.AddWithValue("$id", exeId);
+            upd.ExecuteNonQuery();
+        }
+
+        tx.Commit();
+        return RetargetResult.Success;
     }
 
     /// <summary>读取某个应用的跟踪策略。</summary>
@@ -205,6 +498,25 @@ public sealed class TrackingRepository
         return map;
     }
 
+    /// <summary>各应用全部已落库的累计(前台+后台)秒数(含所有运行)。用作展示累计的下限兜底。</summary>
+    public IReadOnlyDictionary<long, long> GetTotalsByApp()
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT e.app_id,
+                   COALESCE(SUM(u.foreground_seconds + u.background_seconds), 0)
+            FROM   usage_stat u
+            JOIN   executable e ON e.id = u.executable_id
+            GROUP  BY e.app_id;
+            """;
+        var map = new Dictionary<long, long>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            map[reader.GetInt64(0)] = reader.GetInt64(1);
+        return map;
+    }
+
     public CollectionMode GetCollectionMode()
     {
         var raw = GetSetting("collection_mode") ?? "AUTO";
@@ -220,6 +532,17 @@ public sealed class TrackingRepository
         cmd.CommandText = "SELECT value FROM setting WHERE key = $k;";
         cmd.Parameters.AddWithValue("$k", key);
         return cmd.ExecuteScalar() as string;
+    }
+
+    /// <summary>写入(或覆盖)一个全局设置项。</summary>
+    public void SetSetting(string key, string value)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "INSERT INTO setting(key,value) VALUES($k,$v) ON CONFLICT(key) DO UPDATE SET value=excluded.value;";
+        cmd.Parameters.AddWithValue("$k", key);
+        cmd.Parameters.AddWithValue("$v", value);
+        cmd.ExecuteNonQuery();
     }
 
     private static void TouchExecutable(SqliteConnection conn, SqliteTransaction tx, long exeId, string? exePath, long now)
@@ -240,10 +563,31 @@ public sealed class TrackingRepository
         _ => TrackMode.Default,
     };
 
-    private static string DeriveDisplayName(string? productName, string? fileDescription, string exeName)
+    private static string DeriveDisplayName(string? exePath, string? productName, string? fileDescription, string exeName)
     {
+        // 默认名优先使用可执行文件所在文件夹名(MOD/绿色游戏通常一个目录一个版本,更直观)。
+        var folder = FolderNameOf(exePath);
+        if (!string.IsNullOrWhiteSpace(folder)) return folder!;
         if (!string.IsNullOrWhiteSpace(productName)) return productName!;
         if (!string.IsNullOrWhiteSpace(fileDescription)) return fileDescription!;
         return exeName;
+    }
+
+    /// <summary>取路径所在目录的名称(如 d:\a\game\x.exe -> game);取不到返回 null。</summary>
+    public static string? FolderNameOf(string? exePath)
+    {
+        if (string.IsNullOrWhiteSpace(exePath)) return null;
+        try
+        {
+            var dir = System.IO.Path.GetDirectoryName(exePath);
+            if (string.IsNullOrWhiteSpace(dir)) return null;
+            var name = System.IO.Path.GetFileName(dir.TrimEnd(
+                System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar));
+            return string.IsNullOrWhiteSpace(name) ? null : name;
+        }
+        catch
+        {
+            return null;
+        }
     }
 }

@@ -18,10 +18,24 @@ public partial class App : System.Windows.Application
     private TrayIcon? _tray;
     private MainWindow? _window;
     private bool _exiting;
+    private System.Threading.Mutex? _singleInstanceMutex;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+
+        // 单实例:同一版本只允许一个实例(Debug 与 Release 用不同互斥名,可同时运行)。
+        _singleInstanceMutex = new System.Threading.Mutex(initiallyOwned: true, AppPaths.SingleInstanceMutex, out var isNew);
+        if (!isNew)
+        {
+            System.Windows.MessageBox.Show(
+                AppPaths.IsDev ? "Time Ledger(开发版)已在运行。" : "Time Ledger 已在运行。",
+                "Time Ledger", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Information);
+            _singleInstanceMutex.Dispose();
+            _singleInstanceMutex = null;
+            Shutdown();
+            return;
+        }
 
         // 关闭主窗口不退出程序;退出由托盘菜单显式触发。
         ShutdownMode = ShutdownMode.OnExplicitShutdown;
@@ -32,7 +46,9 @@ public partial class App : System.Windows.Application
                 // Core:数据库 + 仓储
                 services.AddSingleton<Database>(_ =>
                 {
-                    var db = new Database();
+                    // Debug 用独立 dev 库(首次从正式库播种),与正式版数据隔离。
+                    AppPaths.SeedDevDbIfNeeded();
+                    var db = new Database(AppPaths.DbPath);
                     db.Initialize();
                     return db;
                 });
@@ -58,12 +74,22 @@ public partial class App : System.Windows.Application
 
         await _host.StartAsync();
 
+        // 若本版本已开启开机自启,刷新注册表为当前真实路径(自愈安装位置变化/旧路径残留)。
+        try { AutoStartManager.RefreshIfEnabled(); } catch { /* 忽略 */ }
+
         _tray = new TrayIcon(ShowMainWindow, ExitApp, AppIconFactory.CreateTrayIcon());
 
         _window = _host.Services.GetRequiredService<MainWindow>();
         _window.Icon = AppIconFactory.CreateImageSource();
         _window.Closing += OnMainWindowClosing;
-        _window.Show();
+
+        // 开机自启(带 --minimized)时静默驻留托盘,不弹主窗口;手动启动则正常显示。
+        var startMinimized = false;
+        foreach (var a in e.Args)
+            if (string.Equals(a, AutoStartManager.MinimizedArg, StringComparison.OrdinalIgnoreCase))
+                startMinimized = true;
+        if (!startMinimized)
+            _window.Show();
     }
 
     private void ShowMainWindow()
@@ -75,12 +101,25 @@ public partial class App : System.Windows.Application
         _window.Activate();
     }
 
-    /// <summary>关闭主窗口:隐藏到托盘而非退出。</summary>
+    /// <summary>关闭主窗口:按配置决定隐藏到托盘还是直接退出。</summary>
     private void OnMainWindowClosing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
         if (_exiting) return;
-        e.Cancel = true;
-        _window?.Hide();
+
+        var closeToTray = true; // 默认最小化到托盘
+        var repo = _host?.Services.GetService<TrackingRepository>();
+        if (repo is not null)
+            closeToTray = (repo.GetSetting("close_to_tray") ?? "1") != "0";
+
+        if (closeToTray)
+        {
+            e.Cancel = true;
+            _window?.Hide();
+        }
+        else
+        {
+            ExitApp();
+        }
     }
 
     private void ExitApp()
@@ -97,6 +136,12 @@ public partial class App : System.Windows.Application
         {
             await _host.StopAsync();
             _host.Dispose();
+        }
+        if (_singleInstanceMutex is not null)
+        {
+            try { _singleInstanceMutex.ReleaseMutex(); } catch { /* 未持有则忽略 */ }
+            _singleInstanceMutex.Dispose();
+            _singleInstanceMutex = null;
         }
         base.OnExit(e);
     }

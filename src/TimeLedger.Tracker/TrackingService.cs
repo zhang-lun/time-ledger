@@ -9,7 +9,7 @@ namespace TimeLedger.Tracker;
 /// <summary>
 /// 采集后台服务:每个采样间隔判定各应用处于"前台"还是"后台",分别累计时长。
 /// - 内存中累计"本次运行"所有应用(黑名单除外)的用量,供主界面实时显示。
-/// - 仅"白名单"(track_mode = ALWAYS)的应用增量写入 usage_stat 落盘累计。
+/// - 仅"白名单"(track_mode = ALWAYS)的应用按分钟分段写入 usage_segment 落盘(见 docs/DESIGN.md §12)。
 /// - 黑名单(NEVER)既不显示也不落盘。其余(DEFAULT)只在内存、不落盘。
 /// </summary>
 public sealed class TrackingService : BackgroundService, ILiveUsageProvider
@@ -27,8 +27,15 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
     // appId -> (显示名, 跟踪策略, 可执行文件路径)。
     private readonly Dictionary<long, (string Name, TrackMode Mode, string? Path)> _appMeta = new();
 
-    // 待落库的白名单累计(executableId -> 前台/后台秒,含小数余量)。
-    private readonly Dictionary<long, (double Fg, double Bg)> _pending = new();
+    // 「打开中的使用段」:executableId -> 段(见 docs/DESIGN.md §12)。只对关注(ALWAYS)应用产段。
+    private readonly Dictionary<long, OpenSegment> _openSegments = new();
+
+    // 已断开、等待落库/终结的段(在锁内入队,Flush 在锁外写库)。
+    private readonly List<OpenSegment> _segmentsToFinalize = new();
+
+    // 本机设备标识(段溯源/合并用);本拍墙钟 UTC 秒。
+    private string _deviceId = "";
+    private long _tickNowSec;
 
     // 指纹解析缓存:fingerprint -> (exeId, appId, mode, name);定期清空以反映模式变更。
     private readonly Dictionary<string, (long ExeId, long AppId, TrackMode Mode, string Name)> _cache = new();
@@ -37,7 +44,8 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
     private readonly Dictionary<long, TrackMode> _modeOverrides = new();
 
     // 见过的进程:pid -> 解析结果。进程存活期间持续按后台累计(即使缩到托盘没窗口)。
-    private readonly Dictionary<int, (long ExeId, long AppId, TrackMode Mode, string Name, string? Path)> _procResolved = new();
+    // StartTicks 用于识别 PID 复用:同一 PID 被新进程复用时启动时间不同,丢弃旧映射避免认错。
+    private readonly Dictionary<int, (long ExeId, long AppId, TrackMode Mode, string Name, string? Path, long StartTicks)> _procResolved = new();
 
     // 本次会话曾被切到前台的应用。只有「前台过」或「关注」的应用才进入实时列表。
     private readonly HashSet<long> _foregroundedApps = new();
@@ -61,6 +69,12 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         _lastTick = _lastFlush = _lastCacheRefresh = DateTime.UtcNow;
+        _deviceId = _repo.GetOrCreateDeviceId();
+
+        // 启动清理:合并因采集进程重启而跨 run 产生的重叠/相邻段(见 MergeOverlappingSegments)。
+        try { _repo.MergeOverlappingSegments(); }
+        catch (Exception ex) { _logger.LogError(ex, "启动合并段失败"); }
+
         try
         {
             while (!stoppingToken.IsCancellationRequested)
@@ -93,6 +107,7 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
         var elapsed = (now - _lastTick).TotalSeconds;
         _lastTick = now;
         if (elapsed <= 0) return;
+        _tickNowSec = ((DateTimeOffset)now).ToUnixTimeSeconds();
 
         // 睡眠/挂起保护:两拍间隔异常变大(如合盖休眠后唤醒)说明中间程序未运行,跳过本拍累计。
         var gap = elapsed > _options.PollInterval.TotalSeconds * 2;
@@ -112,7 +127,7 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
             if (fg is not null && Resolve(fg) is { } fgr)
             {
                 fgPid = (int)fg.ProcessId;
-                _procResolved[fgPid] = (fgr.ExeId, fgr.AppId, fgr.Mode, fgr.Name, fg.ExePath);
+                _procResolved[fgPid] = (fgr.ExeId, fgr.AppId, fgr.Mode, fgr.Name, fg.ExePath, fg.StartTicks);
                 _foregroundedApps.Add(fgr.AppId);   // 标记为"前台过",可进入实时列表
                 fgAppId = Account(fgr, elapsed, 0, fg.ExePath);
             }
@@ -121,20 +136,21 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
             foreach (var w in ProcessFingerprinter.EnumerateWindowed())
             {
                 if (Resolve(w) is not { } r) continue;
-                _procResolved[(int)w.ProcessId] = (r.ExeId, r.AppId, r.Mode, r.Name, w.ExePath);
+                _procResolved[(int)w.ProcessId] = (r.ExeId, r.AppId, r.Mode, r.Name, w.ExePath, w.StartTicks);
             }
 
             // 后台:见过的进程只要还存活就算后台(覆盖缩到托盘、无窗口的情况)。
             // 按应用去重,避免多进程应用(浏览器/微信)重复累计。
-            var bgApps = new Dictionary<long, (long ExeId, long AppId, TrackMode Mode, string Name, string? Path)>();
+            var bgApps = new Dictionary<long, (long ExeId, long AppId, TrackMode Mode, string Name, string? Path, long StartTicks)>();
             foreach (var pid in _procResolved.Keys.ToList())
             {
-                if (!IsProcessAlive(pid))
+                var res = _procResolved[pid];
+                // 校验进程身份:不存活,或 PID 被复用(启动时间不一致)则丢弃。
+                if (!IsSameProcessAlive(pid, res.StartTicks))
                 {
                     _procResolved.Remove(pid);
                     continue;
                 }
-                var res = _procResolved[pid];
                 if (res.AppId == fgAppId) continue;   // 前台应用已计
                 bgApps[res.AppId] = res;              // 每个应用记一次
             }
@@ -147,18 +163,52 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
                     continue;
                 Account((res.ExeId, res.AppId, res.Mode, res.Name), 0, elapsed, res.Path);
             }
+
+            // 进程已全部退出的应用从实时列表移除(实时页只展示当前在运行的程序)。
+            // 落盘走「打开中的段」(按 exeId),不受此影响,数据不丢。
+            var aliveAppIds = new HashSet<long>();
+            foreach (var res in _procResolved.Values) aliveAppIds.Add(res.AppId);
+            var removedAny = false;
+            lock (_lock)
+            {
+                foreach (var appId in _runTotals.Keys.ToList())
+                {
+                    if (aliveAppIds.Contains(appId)) continue;
+                    _runTotals.Remove(appId);
+                    _appMeta.Remove(appId);
+                    _foregroundedApps.Remove(appId);   // 下次再启动时重新按"前台过"判定
+                    removedAny = true;
+                }
+
+                // 段断开:打开中的段若已空闲≥1分钟(含进程退出),关闭它(单分钟段丢弃,见 §12.2)。
+                SweepIdleSegments();
+            }
+
+            // 有应用退出时立即落库,让「关注」页的已落库本次值及时跟上内存清空前的累计,避免短暂回退。
+            if (removedAny) Flush(force: false);
         }
 
         if (now - _lastFlush >= _options.FlushInterval)
             Flush(force: false);
     }
 
-    private static bool IsProcessAlive(int pid)
+    private static bool IsSameProcessAlive(int pid, long expectedStartTicks)
     {
         try
         {
             using var p = System.Diagnostics.Process.GetProcessById(pid);
-            return !p.HasExited;
+            if (p.HasExited) return false;
+            // 期望启动时间为 0 表示原本就读不到(权限受限),不做复用校验。
+            if (expectedStartTicks == 0) return true;
+            try
+            {
+                return p.StartTime.ToUniversalTime().Ticks == expectedStartTicks;
+            }
+            catch
+            {
+                // 无法读取当前启动时间时,保守认为仍是同一进程。
+                return true;
+            }
         }
         catch
         {
@@ -208,43 +258,121 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
 
             if (mode == TrackMode.Always)
             {
-                var p = _pending.TryGetValue(r.ExeId, out var pv) ? pv : (Fg: 0d, Bg: 0d);
-                _pending[r.ExeId] = (p.Fg + fg, p.Bg + bg);
+                // 关注应用:把本拍秒数累进「打开中的段」(按分钟分段,见 §12)。
+                AccrueSegment(r.ExeId, fg, bg);
             }
         }
         return r.AppId;
     }
 
-    /// <summary>把白名单累计的整数秒写库,保留小数余量。DB 写在锁外进行。</summary>
+    /// <summary>
+    /// 把本拍秒数累进某可执行文件「打开中的段」。需在持锁下调用。
+    /// 段边界规则见 docs/DESIGN.md §12:跨本地零点或返回时已断段则开新段。
+    /// </summary>
+    private void AccrueSegment(long exeId, double fg, double bg)
+    {
+        var curMin = (_tickNowSec / 60) * 60;
+        if (!_openSegments.TryGetValue(exeId, out var seg))
+        {
+            seg = NewSegment(exeId, curMin);
+            _openSegments[exeId] = seg;
+        }
+        else if (curMin - seg.LastActiveMinute > 60 || LocalDateOf(curMin) != seg.StartLocalDate)
+        {
+            // 空闲≥1分钟(返回时)或跨本地零点 → 断旧段、开新段。
+            EnqueueClose(seg);
+            seg = NewSegment(exeId, curMin);
+            _openSegments[exeId] = seg;
+        }
+
+        seg.LastActiveMinute = curMin;
+        seg.Fg += fg;
+        seg.Bg += bg;
+    }
+
+    /// <summary>关闭所有「已空闲≥1分钟」的打开段(含进程退出场景)。需在持锁下调用。</summary>
+    private void SweepIdleSegments()
+    {
+        var curMin = (_tickNowSec / 60) * 60;
+        foreach (var exeId in _openSegments.Keys.ToList())
+        {
+            var seg = _openSegments[exeId];
+            if (curMin - seg.LastActiveMinute > 60)
+            {
+                EnqueueClose(seg);
+                _openSegments.Remove(exeId);
+            }
+        }
+    }
+
+    // 关闭一个段:跨了分钟才入队落库;单分钟段直接丢弃(§12.2)。
+    private void EnqueueClose(OpenSegment seg)
+    {
+        if (SpansMultipleMinutes(seg)) _segmentsToFinalize.Add(seg);
+    }
+
+    private OpenSegment NewSegment(long exeId, long startMin) => new()
+    {
+        ExeId = exeId,
+        Uuid = Guid.NewGuid().ToString("N"),
+        RunStart = _runContext.RunStartTs,
+        StartTs = startMin,
+        LastActiveMinute = startMin,
+        StartLocalDate = LocalDateOf(startMin),
+        DbId = 0,
+    };
+
+    private static bool SpansMultipleMinutes(OpenSegment seg) => seg.LastActiveMinute > seg.StartTs;
+
+    private static DateOnly LocalDateOf(long unixSec) =>
+        DateOnly.FromDateTime(DateTimeOffset.FromUnixTimeSeconds(unixSec).ToLocalTime().DateTime);
+
+    /// <summary>把打开/已断开的段落库。退出时(force)终结全部打开段。DB 写在锁外进行。</summary>
     private void Flush(bool force)
     {
         _lastFlush = DateTime.UtcNow;
-        var batch = new List<(long Exe, long Fg, long Bg)>();
+        var batch = new List<OpenSegment>();
 
         lock (_lock)
         {
-            foreach (var exeId in _pending.Keys.ToList())
-            {
-                var (fg, bg) = _pending[exeId];
-                long fgWhole = force ? (long)Math.Round(fg) : (long)fg;
-                long bgWhole = force ? (long)Math.Round(bg) : (long)bg;
-                if (fgWhole > 0 || bgWhole > 0) batch.Add((exeId, fgWhole, bgWhole));
-                _pending[exeId] = (fg - fgWhole, bg - bgWhole);
-            }
-            if (force) _pending.Clear();
+            // 已断开待落库的段。
+            batch.AddRange(_segmentsToFinalize);
+            _segmentsToFinalize.Clear();
+
+            // 打开中且已跨分钟的段:周期更新其 end_ts/秒数;退出时一并终结。
+            foreach (var seg in _openSegments.Values)
+                if (SpansMultipleMinutes(seg)) batch.Add(seg);
+            if (force) _openSegments.Clear();
         }
 
-        foreach (var b in batch)
+        foreach (var seg in batch)
         {
             try
             {
-                _repo.AddUsage(b.Exe, _runContext.RunStartTs, b.Fg, b.Bg);
+                // tick 线程内单线程访问,回写 DbId 安全。
+                seg.DbId = _repo.UpsertSegment(
+                    seg.DbId, seg.Uuid, seg.ExeId, seg.RunStart,
+                    seg.StartTs, seg.LastActiveMinute + 60,
+                    (long)Math.Round(seg.Fg), (long)Math.Round(seg.Bg), _deviceId);
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "写入用量失败");
+                _logger.LogError(ex, "写入使用段失败");
             }
         }
+    }
+
+    /// <summary>打开中的使用段(内存态);跨了分钟才落库,见 docs/DESIGN.md §12。</summary>
+    private sealed class OpenSegment
+    {
+        public long ExeId;
+        public string Uuid = "";
+        public long RunStart;
+        public long StartTs;            // 段起始(对齐到分钟,UTC 秒)
+        public long LastActiveMinute;   // 最后活跃分钟(对齐到分钟,UTC 秒)
+        public DateOnly StartLocalDate; // 起始的本地日期(用于跨零点断段)
+        public double Fg, Bg;           // 段内前台/后台秒(含小数余量)
+        public long DbId;               // 0 = 尚未入库
     }
 
     public IReadOnlyList<LiveUsage> GetSnapshot()

@@ -10,7 +10,16 @@ namespace TimeLedger.App;
 /// <summary>程序自身图标:运行时自动绘制一个时钟徽标(无需外部资源)。</summary>
 public static class AppIconFactory
 {
-    /// <summary>生成应用图标位图(蓝色圆角底 + 白色时钟)。</summary>
+    // 背景渐变色:正式版偏绿,开发版偏蓝,便于同机区分两版。
+#if DEBUG
+    private static readonly Drawing.Color BgFrom = Drawing.Color.FromArgb(0x25, 0x63, 0xEB); // 蓝
+    private static readonly Drawing.Color BgTo = Drawing.Color.FromArgb(0x1E, 0x40, 0xAF);
+#else
+    private static readonly Drawing.Color BgFrom = Drawing.Color.FromArgb(0x16, 0xA3, 0x4A); // 绿
+    private static readonly Drawing.Color BgTo = Drawing.Color.FromArgb(0x15, 0x80, 0x3D);
+#endif
+
+    /// <summary>生成应用图标位图(圆角渐变底 + 白色时钟)。</summary>
     public static Drawing.Bitmap CreateBitmap(int size = 256)
     {
         var bmp = new Drawing.Bitmap(size, size);
@@ -18,12 +27,11 @@ public static class AppIconFactory
         g.SmoothingMode = Drawing2D.SmoothingMode.AntiAlias;
         g.Clear(Drawing.Color.Transparent);
 
-        // 圆角蓝色渐变背景
+        // 圆角渐变背景
         var rect = new Drawing.RectangleF(0, 0, size, size);
         using (var path = RoundedRect(rect, size * 0.22f))
         using (var brush = new Drawing2D.LinearGradientBrush(
-            rect, Drawing.Color.FromArgb(0x25, 0x63, 0xEB), Drawing.Color.FromArgb(0x1E, 0x40, 0xAF),
-            Drawing2D.LinearGradientMode.ForwardDiagonal))
+            rect, BgFrom, BgTo, Drawing2D.LinearGradientMode.ForwardDiagonal))
         {
             g.FillPath(brush, path);
         }

@@ -422,5 +422,110 @@ time-ledger/
 - **多显示器 / 多窗口**:只认「系统前台活动窗口」,符合「我在用哪个」的直觉。
 - **时区**:存储用 Unix UTC 秒,聚合按本地时区切「天/周」,避免跨时区错算。
 - **隐私**:数据全部本地,不上传。窗口标题可能含敏感信息,提供「不记录标题」选项。
+
+---
+
+## 12. 使用分段模型(方案 B,当前实现)
+
+> 取代早期「单计数器」(`usage_stat` 每 `(exe, run)` 一行只增不分布)的存储方式。
+> 目标:把「一个总时长」拆成**一段段使用时段**,支撑「单应用按天」「按日期看时间轴」「导入/导出/合并」。
+
+### 12.1 段(Segment)定义与断段规则
+
+以**分钟**为原子单位:某分钟内有任意使用(前台或后台)= 该分钟「活跃」。
+
+- 维护「上一个活跃分钟」`lastActiveMinute`。
+- **连续活跃分钟合并成一段**;只要中间夹了 **≥1 个完全空闲的分钟**(前后台都没用),就断成两段。
+  - 判据:`当前分钟 - lastActiveMinute > 60秒` → 断段。
+- 跨本地零点也强制断段(保证按天归属干净)。
+
+**例子**(同一程序):
+
+| 使用情况 | 段数 | 说明 |
+| --- | --- | --- |
+| 01:00~03:00 连续 | 1 段 | 无空闲分钟 |
+| 01:00~03:00 + 04:00~04:30(中间空 1h) | 2 段 | 03:00~04:00 大量空闲分钟 → 断 |
+| 05:05~05:07 用→退,05:08 立即重开 | 1 段 | 分钟 05/06/07/08 连续活跃,无空闲分钟 |
+| 07 退,08 整分钟没开,09 再开 | 2 段 | 分钟 08 完全空闲 → 断 |
+
+### 12.2 单分钟段不入库
+
+一个段关闭时,若它**只覆盖一个分钟桶**(`floor(start/60) == floor(lastActiveMinute/60)`,
+等价 `end - start ≤ 60`)→ **丢弃,不写库**。用于过滤「01:01 打开、01:01 又退出」这类瞬时噪声。
+
+- 打开中的段**先不判定**,只在「关闭」那一刻检查;打开中的单分钟段暂存内存、不落库。
+- 一旦跨了分钟(首次 flush 写盘),就最多丢一个 flush 周期(~3 秒)。
+
+### 12.3 表结构
+
+```sql
+-- 事实源:一段连续使用一行,不可变。usage_stat 由它派生(视图)。
+CREATE TABLE usage_segment (
+    id            INTEGER PRIMARY KEY,
+    uuid          TEXT    NOT NULL UNIQUE,   -- 全局唯一(导入/合并去重)
+    executable_id INTEGER NOT NULL REFERENCES executable(id),
+    run_start     INTEGER NOT NULL,          -- 哪一次采集运行
+    start_ts      INTEGER NOT NULL,          -- 段起始 UTC 秒(对齐到分钟)
+    end_ts        INTEGER NOT NULL,          -- 段结束 = 最后活跃分钟 + 60
+    fg_seconds    INTEGER NOT NULL DEFAULT 0,-- 段内前台秒(精确)
+    bg_seconds    INTEGER NOT NULL DEFAULT 0,-- 段内后台秒(精确)
+    device_id     TEXT    NOT NULL DEFAULT '',-- 来源设备(溯源/泳道)
+    synthetic     INTEGER NOT NULL DEFAULT 0  -- 1 = 近似生成
+);
+CREATE INDEX idx_segment_exe_start ON usage_segment(executable_id, start_ts);
+CREATE INDEX idx_segment_start     ON usage_segment(start_ts);
+
+-- 兼容层:把段聚合回旧的 (exe, run) 计数,现有「关注/实时累计」查询零改动。
+CREATE VIEW usage_stat AS
+SELECT executable_id, run_start,
+       SUM(fg_seconds) AS foreground_seconds,
+       SUM(bg_seconds) AS background_seconds,
+       MAX(end_ts)     AS updated_at
+FROM   usage_segment
+GROUP  BY executable_id, run_start;
+```
+
+> `usage_stat` 改为**视图**是关键设计:读侧(关注页累计、实时页、详情、排行)的 SQL 全部不变,
+> 只把写侧从「累加计数行」换成「UPSERT 打开中的段」。
+
+### 12.4 采集端段状态机
+
+只对**关注(`track_mode = ALWAYS`)**的应用产段(与「关注=落盘」一致)。每个可执行文件维护一个
+「打开中的段」`OpenSegment{ exeId, startTs, lastActiveMinute, fg, bg, runStart, uuid, dbId }`:
+
+```
+每拍(~1s,已知本应用本拍的 fg/bg 秒):
+  curMin = floor(now/60)*60
+  seg = open[exeId]
+  if seg == null:            open[exeId] = new Seg(start=curMin, lastMin=curMin)
+  elif curMin - seg.lastMin > 60 或 跨本地零点:
+                             Close(seg); open[exeId] = new Seg(start=curMin, ...)
+  seg.lastMin = curMin; seg.end = curMin+60; seg += 本拍秒
+
+每拍末:对所有 open 段,若 curMin - seg.lastMin > 60(空闲≥1分钟,含进程退出)→ Close 并移除
+flush(每 3s / 退出 force):UPSERT「跨了分钟」的 open 段(INSERT 取 id,后续 UPDATE end/秒数)
+Close(seg):若仍是单分钟 → 丢弃;否则最终 UPSERT
+```
+
+- **显示(实时/关注页)**:仍走内存秒级累加器,**每秒跳**,不受分钟段影响。
+- **存储**:分钟段,3 秒落库,秒数精确、分段边界对齐分钟。
+- 两者差异 ≤ 一个 flush 周期(~3 秒)+ 单分钟丢弃的几秒,可接受。
+
+### 12.5 视图与查询
+
+- **单应用按天**:`usage_segment` 按本地日期分组求和(跨零点段已断开,直接归属)。
+- **按日期时间轴**:取与当天 `[0:00,24:00)` 重叠的段,按 `start_ts` 排序画色带;多设备按 `device_id` 分泳道。
+- **关注/实时累计**:经 `usage_stat` 视图照旧求和,显示侧再叠加内存秒级值。
+
+### 12.6 导入 / 导出 / 合并
+
+- **导出**:`usage_segment` + 引用到的 app/executable 字典 + `meta`(schema 版本、device_id、导出时间)。
+- **合并(幂等)**:executable 按 `fingerprint` 对齐,app 按 `uuid` 对齐,segment 按 `uuid` 去重并集插入。
+  段不可变 + 全局 uuid → 并集天然幂等,导两次无变化;不同设备同一时刻的段都保留、时间轴分泳道。
+
+### 12.7 容量
+
+- 行数 = **段数**,与时长无关:2 小时连用 = 1 行。三四十个程序的写入只跟「同时在跑的数量」相关(通常 < 20),与登记总数、历史天数无关。
+- 崩溃 / 断电:WAL 保证已落库部分不损坏,最多丢最后一个 flush 周期(~3 秒);正常退出 0 丢失。
 ```
 

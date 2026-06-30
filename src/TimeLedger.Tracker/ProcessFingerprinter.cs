@@ -12,22 +12,13 @@ public sealed record ForegroundInfo(
     string? WindowTitle,
     string? FileDescription,
     string? Company,
-    string? ProductName)
+    string? ProductName,
+    long StartTicks)
 {
     /// <summary>
-    /// 归一化指纹:优先 company+product,退化到 exeName+description,再退化到 exePath。
+    /// 归一化指纹:优先 company+product+exeName,退化到 exeName+description,再退化到 exePath。
     /// </summary>
-    public string Fingerprint
-    {
-        get
-        {
-            if (!string.IsNullOrWhiteSpace(Company) && !string.IsNullOrWhiteSpace(ProductName))
-                return $"cp:{Company}|{ProductName}".ToLowerInvariant();
-            if (!string.IsNullOrWhiteSpace(FileDescription))
-                return $"nd:{ExeName}|{FileDescription}".ToLowerInvariant();
-            return $"p:{ExePath ?? ExeName}".ToLowerInvariant();
-        }
-    }
+    public string Fingerprint => AppFingerprint.Compute(Company, ProductName, FileDescription, ExeName, ExePath);
 }
 
 /// <summary>读取前台窗口及其进程指纹信息。</summary>
@@ -84,9 +75,19 @@ public static class ProcessFingerprinter
     {
         string exeName;
         string? exePath = null, fileDescription = null, company = null, productName = null;
+        long startTicks = 0;
         try
         {
             exeName = proc.ProcessName + ".exe";
+            try
+            {
+                // 进程启动时间作为进程身份的一部分,用于识别 PID 复用(避免把新进程错认成旧应用)。
+                startTicks = proc.StartTime.ToUniversalTime().Ticks;
+            }
+            catch
+            {
+                // 部分进程(高权限/系统)无法读取启动时间,退化为 0(不参与复用校验)。
+            }
             try
             {
                 // 优先用 QueryFullProcessImageName(跨位数/后台进程更可靠),退化到 MainModule。
@@ -111,7 +112,7 @@ public static class ProcessFingerprinter
         }
 
         return new ForegroundInfo((uint)proc.Id, exeName, exePath, windowTitle,
-            fileDescription, company, productName);
+            fileDescription, company, productName, startTicks);
     }
 
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string? Description, string? Company, string? Product)> VersionCache = new();

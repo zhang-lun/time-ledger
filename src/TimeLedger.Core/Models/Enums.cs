@@ -22,3 +22,16 @@ public enum TrackMode
     /// <summary>黑名单:任何模式下都不计时。</summary>
     Never,
 }
+
+/// <summary>改绑应用可执行路径的结果。</summary>
+public enum RetargetResult
+{
+    /// <summary>改绑成功。</summary>
+    Success,
+
+    /// <summary>该应用没有可改绑的可执行文件记录。</summary>
+    NoExecutable,
+
+    /// <summary>目标路径的指纹已被其它应用占用,拒绝改绑。</summary>
+    FingerprintConflict,
+}

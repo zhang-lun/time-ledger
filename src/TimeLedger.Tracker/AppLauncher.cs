@@ -32,7 +32,9 @@ public sealed class AppLauncher
         {
             var info = FileVersionInfo.GetVersionInfo(exePath);
             var exeName = Path.GetFileName(exePath);
-            var fingerprint = BuildFingerprint(info, exeName, exePath);
+            var fingerprint = AppFingerprint.Compute(
+                NullIfEmpty(info.CompanyName), NullIfEmpty(info.ProductName),
+                NullIfEmpty(info.FileDescription), exeName, exePath);
 
             var (_, appId, _, _) = _repo.ResolveExecutable(
                 fingerprint, exeName, exePath,
@@ -50,13 +52,29 @@ public sealed class AppLauncher
         return process;
     }
 
-    private static string BuildFingerprint(FileVersionInfo info, string exeName, string exePath)
+    /// <summary>
+    /// 改绑某个应用到新的可执行文件路径(MOD 换目录后手动修正):
+    /// 读取新文件的版本元数据,按统一规则重算指纹,交由仓储更新代表性 executable。
+    /// 历史统计因 executable_id 不变而完整保留。
+    /// </summary>
+    public RetargetResult RetargetApp(long appId, string newExePath)
     {
-        if (!string.IsNullOrWhiteSpace(info.CompanyName) && !string.IsNullOrWhiteSpace(info.ProductName))
-            return $"cp:{info.CompanyName}|{info.ProductName}".ToLowerInvariant();
-        if (!string.IsNullOrWhiteSpace(info.FileDescription))
-            return $"nd:{exeName}|{info.FileDescription}".ToLowerInvariant();
-        return $"p:{exePath}".ToLowerInvariant();
+        string? fileDescription = null, company = null, productName = null;
+        try
+        {
+            var info = FileVersionInfo.GetVersionInfo(newExePath);
+            fileDescription = NullIfEmpty(info.FileDescription);
+            company = NullIfEmpty(info.CompanyName);
+            productName = NullIfEmpty(info.ProductName);
+        }
+        catch
+        {
+            // 读取版本信息失败不阻断改绑;指纹仍可基于路径生成。
+        }
+
+        var exeName = Path.GetFileName(newExePath);
+        var fingerprint = AppFingerprint.Compute(company, productName, fileDescription, exeName, newExePath);
+        return _repo.RetargetApp(appId, newExePath, fingerprint, exeName, fileDescription, company, productName);
     }
 
     private static string? NullIfEmpty(string? s) => string.IsNullOrWhiteSpace(s) ? null : s;

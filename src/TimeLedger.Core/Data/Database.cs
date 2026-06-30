@@ -57,26 +57,130 @@ public sealed class Database
     /// <summary>幂等的增量迁移:为旧库补齐新增列/表。</summary>
     private static void Migrate(SqliteConnection conn)
     {
-        if (!ColumnExists(conn, "usage_session", "run_start"))
+        // v3:指纹方案升级——cp 指纹(company|product)补入 exe_name,
+        // 与新版 AppFingerprint 对齐,避免不同程序共享版本元数据时相互覆盖。
+        // 不迁移则旧条目在新方案下会被当成新应用重复登记、丢失累计。
+        if (GetSetting(conn, "migrated_v3") is null)
         {
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = "ALTER TABLE usage_session ADD COLUMN run_start INTEGER NOT NULL DEFAULT 0;";
-            cmd.ExecuteNonQuery();
+            using (var cmd = conn.CreateCommand())
+            {
+                // 仅处理尚未带文件名后缀的旧 cp 指纹;exe_name 统一小写以匹配 ToLowerInvariant。
+                cmd.CommandText = @"
+                    UPDATE executable
+                    SET    fingerprint = fingerprint || '|' || lower(exe_name)
+                    WHERE  fingerprint LIKE 'cp:%';";
+                cmd.ExecuteNonQuery();
+            }
+            SetSetting(conn, "migrated_v3", "1");
         }
 
-        if (GetSetting(conn, "migrated_v2") is null)
+        // v4:指纹改以完整 exe 路径为主键(p:),彻底区分同一引擎 MOD 出来、
+        // 公司/产品/文件名都相同、仅安装目录不同的程序。把已有 exe_path 转成路径指纹。
+        // 安全去重:同一路径只取最小 id 的一行迁移,且避免与现有指纹冲突(UNIQUE 约束)。
+        if (GetSetting(conn, "migrated_v4") is null)
         {
             using (var cmd = conn.CreateCommand())
             {
                 cmd.CommandText = @"
-                    INSERT INTO usage_stat (executable_id, run_start, foreground_seconds, background_seconds, updated_at)
-                    SELECT executable_id, run_start, SUM(active_seconds + idle_seconds), 0, strftime('%s','now')
-                    FROM usage_session
-                    GROUP BY executable_id, run_start
-                    ON CONFLICT(executable_id, run_start) DO NOTHING;";
+                    UPDATE executable
+                    SET    fingerprint = 'p:' || lower(exe_path)
+                    WHERE  exe_path IS NOT NULL
+                      AND  fingerprint <> 'p:' || lower(exe_path)
+                      AND  id = (SELECT MIN(e2.id) FROM executable e2
+                                 WHERE lower(e2.exe_path) = lower(executable.exe_path))
+                      AND  NOT EXISTS (SELECT 1 FROM executable e3
+                                       WHERE e3.fingerprint = 'p:' || lower(executable.exe_path)
+                                         AND e3.id <> executable.id);";
                 cmd.ExecuteNonQuery();
             }
-            SetSetting(conn, "migrated_v2", "1");
+            SetSetting(conn, "migrated_v4", "1");
+        }
+
+        // v5:默认显示名改为可执行文件所在文件夹名。一次性刷新现有记录的 app.display_name。
+        if (GetSetting(conn, "migrated_v5") is null)
+        {
+            RefreshDisplayNamesToFolder(conn);
+            SetSetting(conn, "migrated_v5", "1");
+        }
+
+        // v6:切换到使用分段模型(docs/DESIGN.md §12)。旧的 usage_stat/usage_session 计数数据全部清除,
+        // usage_stat 由 usage_segment 派生为视图。usage_segment 表本身已由 SchemaSql 创建。
+        if (GetSetting(conn, "migrated_v6") is null)
+        {
+            using (var drop = conn.CreateCommand())
+            {
+                drop.CommandText = "DROP TABLE IF EXISTS usage_session; DROP TABLE IF EXISTS daily_rollup;";
+                drop.ExecuteNonQuery();
+            }
+
+            // usage_stat 旧为表、现为视图:按当前类型选择正确的删除语句,再重建视图。
+            var statType = GetObjectType(conn, "usage_stat");
+            if (statType == "table")
+            {
+                using var dt = conn.CreateCommand();
+                dt.CommandText = "DROP TABLE usage_stat;";
+                dt.ExecuteNonQuery();
+            }
+            else if (statType == "view")
+            {
+                using var dv = conn.CreateCommand();
+                dv.CommandText = "DROP VIEW usage_stat;";
+                dv.ExecuteNonQuery();
+            }
+
+            using (var cv = conn.CreateCommand())
+            {
+                cv.CommandText = @"
+                    CREATE VIEW usage_stat AS
+                    SELECT executable_id, run_start,
+                           SUM(fg_seconds) AS foreground_seconds,
+                           SUM(bg_seconds) AS background_seconds,
+                           MAX(end_ts)     AS updated_at
+                    FROM   usage_segment
+                    GROUP  BY executable_id, run_start;";
+                cv.ExecuteNonQuery();
+            }
+            SetSetting(conn, "migrated_v6", "1");
+        }
+    }
+
+    /// <summary>返回 sqlite_master 中某对象的类型(table/view/index...);不存在返回 null。</summary>
+    private static string? GetObjectType(SqliteConnection conn, string name)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT type FROM sqlite_master WHERE name = $n LIMIT 1;";
+        cmd.Parameters.AddWithValue("$n", name);
+        return cmd.ExecuteScalar() as string;
+    }
+
+    /// <summary>把各应用的显示名刷新为代表性可执行文件所在文件夹名(取不到则保持原名)。</summary>
+    private static void RefreshDisplayNamesToFolder(SqliteConnection conn)
+    {
+        var updates = new List<(long AppId, string Name)>();
+        using (var read = conn.CreateCommand())
+        {
+            // 每个 app 取最小 id 的 executable 作为代表(与改绑/详情逻辑一致)。
+            read.CommandText = @"
+                SELECT a.id, e.exe_path
+                FROM   app a
+                JOIN   executable e ON e.id = (SELECT MIN(id) FROM executable WHERE app_id = a.id)
+                WHERE  e.exe_path IS NOT NULL;";
+            using var reader = read.ExecuteReader();
+            while (reader.Read())
+            {
+                var appId = reader.GetInt64(0);
+                var folder = TrackingRepository.FolderNameOf(reader.GetString(1));
+                if (!string.IsNullOrWhiteSpace(folder)) updates.Add((appId, folder!));
+            }
+        }
+
+        foreach (var (appId, name) in updates)
+        {
+            using var upd = conn.CreateCommand();
+            upd.CommandText = "UPDATE app SET display_name = $name WHERE id = $id;";
+            upd.Parameters.AddWithValue("$name", name);
+            upd.Parameters.AddWithValue("$id", appId);
+            upd.ExecuteNonQuery();
         }
     }
 
@@ -137,27 +241,30 @@ public sealed class Database
             last_seen        INTEGER NOT NULL
         );
 
-        CREATE TABLE IF NOT EXISTS usage_session (
-            id             INTEGER PRIMARY KEY,
-            executable_id  INTEGER NOT NULL REFERENCES executable(id),
-            window_title   TEXT,
-            start_ts       INTEGER NOT NULL,
-            end_ts         INTEGER,
-            active_seconds INTEGER NOT NULL DEFAULT 0,
-            idle_seconds   INTEGER NOT NULL DEFAULT 0,
-            run_start      INTEGER NOT NULL DEFAULT 0
+        -- 事实源:一段连续使用一行(见 docs/DESIGN.md §12)。不可变。
+        CREATE TABLE IF NOT EXISTS usage_segment (
+            id            INTEGER PRIMARY KEY,
+            uuid          TEXT    NOT NULL UNIQUE,
+            executable_id INTEGER NOT NULL REFERENCES executable(id),
+            run_start     INTEGER NOT NULL,
+            start_ts      INTEGER NOT NULL,
+            end_ts        INTEGER NOT NULL,
+            fg_seconds    INTEGER NOT NULL DEFAULT 0,
+            bg_seconds    INTEGER NOT NULL DEFAULT 0,
+            device_id     TEXT    NOT NULL DEFAULT '',
+            synthetic     INTEGER NOT NULL DEFAULT 0
         );
-        CREATE INDEX IF NOT EXISTS idx_session_start ON usage_session(start_ts);
-        CREATE INDEX IF NOT EXISTS idx_session_exe   ON usage_session(executable_id);
+        CREATE INDEX IF NOT EXISTS idx_segment_exe_start ON usage_segment(executable_id, start_ts);
+        CREATE INDEX IF NOT EXISTS idx_segment_start     ON usage_segment(start_ts);
 
-        CREATE TABLE IF NOT EXISTS usage_stat (
-            executable_id      INTEGER NOT NULL REFERENCES executable(id),
-            run_start          INTEGER NOT NULL,
-            foreground_seconds INTEGER NOT NULL DEFAULT 0,
-            background_seconds INTEGER NOT NULL DEFAULT 0,
-            updated_at         INTEGER NOT NULL,
-            PRIMARY KEY (executable_id, run_start)
-        );
+        -- 兼容视图:把段聚合回旧的 (exe, run) 计数,使现有读查询零改动。
+        CREATE VIEW IF NOT EXISTS usage_stat AS
+        SELECT executable_id, run_start,
+               SUM(fg_seconds) AS foreground_seconds,
+               SUM(bg_seconds) AS background_seconds,
+               MAX(end_ts)     AS updated_at
+        FROM   usage_segment
+        GROUP  BY executable_id, run_start;
 
         CREATE TABLE IF NOT EXISTS launch_entry (
             id           INTEGER PRIMARY KEY,
