@@ -113,7 +113,7 @@ public partial class MainWindow : Window
     private void RenameBox_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
     {
         if (sender is not System.Windows.Controls.TextBox tb || DataContext is not MainViewModel vm) return;
-        if (tb.Tag is not WhitelistRowVm row) return;
+        if (tb.Tag is not ViewModels.IEditableRow row) return;
 
         if (e.Key == Key.Enter)
         {
@@ -132,7 +132,7 @@ public partial class MainWindow : Window
     /// <summary>失去焦点视为完成重命名。</summary>
     private void RenameBox_LostFocus(object sender, RoutedEventArgs e)
     {
-        if (sender is System.Windows.Controls.TextBox tb && DataContext is MainViewModel vm && tb.Tag is WhitelistRowVm row)
+        if (sender is System.Windows.Controls.TextBox tb && DataContext is MainViewModel vm && tb.Tag is ViewModels.IEditableRow row)
             vm.CommitRename(row, tb.Text);
     }
 
@@ -152,5 +152,71 @@ public partial class MainWindow : Window
     {
         if (DataContext is MainViewModel vm && e.NewSize.Width > 0)
             vm.TimelineWidth = e.NewSize.Width;
+    }
+
+    /// <summary>点击/右键时间轴空白处(非泳道)取消选中,隐藏当天使用时段面板。
+    /// 用 Preview(隧道)以便先于 ScrollViewer 抢焦点前拿到事件。</summary>
+    private void TimelineBody_PreviewMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (DataContext is not MainViewModel vm) return;
+        // 若点击落在某个泳道上,交给泳道自身的选中命令,不清除。
+        for (var src = e.OriginalSource as DependencyObject; src != null;
+             src = System.Windows.Media.VisualTreeHelper.GetParent(src))
+        {
+            if (src is FrameworkElement { DataContext: ViewModels.TimelineLaneVm }) return;
+        }
+        vm.ClearLaneSelection();
+    }
+
+    /// <summary>
+    /// 悬停「附件」时动态构建子菜单:空则只有「添加文件…」;有则每个附件单击直接打开,
+    /// 右键弹出「打开/重命名/删除/上移/下移」。轻量,不再开独立窗口。
+    /// </summary>
+    private void AttachmentsMenu_SubmenuOpened(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.MenuItem menu || DataContext is not MainViewModel vm) return;
+        if (WhitelistGrid.SelectedItem is not WhitelistRowVm row) { menu.Items.Clear(); return; }
+        BuildAttachmentsSubmenu(menu, row, vm);
+    }
+
+    private void BuildAttachmentsSubmenu(System.Windows.Controls.MenuItem menu, WhitelistRowVm row, MainViewModel vm)
+    {
+        menu.Items.Clear();
+
+        foreach (var att in row.Attachments)
+        {
+            var item = new System.Windows.Controls.MenuItem { Header = att.Name };
+            item.Click += (_, _) => att.OpenCommand.Execute(null);
+
+            var cm = new ContextMenu();
+            cm.Items.Add(MakeMenuItem("打开", () => att.OpenCommand.Execute(null)));
+            cm.Items.Add(new Separator());
+            cm.Items.Add(MakeMenuItem("重命名", () => vm.RenameAttachmentFor(row, att)));
+            cm.Items.Add(MakeMenuItem("删除", () => vm.DeleteAttachmentFor(row, att)));
+            cm.Items.Add(new Separator());
+            // 上移/下移后就地重建子菜单,使已展开的菜单立即反映新顺序。
+            cm.Items.Add(MakeMenuItem("上移", () => { vm.MoveAttachment(row, att, -1); BuildAttachmentsSubmenu(menu, row, vm); }));
+            cm.Items.Add(MakeMenuItem("下移", () => { vm.MoveAttachment(row, att, +1); BuildAttachmentsSubmenu(menu, row, vm); }));
+            item.ContextMenu = cm;
+            item.PreviewMouseRightButtonUp += (s2, e2) =>
+            {
+                cm.PlacementTarget = s2 as UIElement;
+                cm.IsOpen = true;
+                e2.Handled = true;
+            };
+
+            menu.Items.Add(item);
+        }
+
+        if (row.Attachments.Count > 0)
+            menu.Items.Add(new Separator());
+        menu.Items.Add(MakeMenuItem("添加文件…", () => vm.AddAttachmentFor(row)));
+    }
+
+    private static System.Windows.Controls.MenuItem MakeMenuItem(string header, Action action)
+    {
+        var mi = new System.Windows.Controls.MenuItem { Header = header };
+        mi.Click += (_, _) => action();
+        return mi;
     }
 }

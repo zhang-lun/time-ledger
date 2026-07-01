@@ -74,6 +74,9 @@ public partial class App : System.Windows.Application
 
         await _host.StartAsync();
 
+        // 启用数据库图标缓存(重启/跨机导入后仍能显示图标)。
+        IconLoader.Initialize(_host.Services.GetRequiredService<TrackingRepository>());
+
         // 若本版本已开启开机自启,刷新注册表为当前真实路径(自愈安装位置变化/旧路径残留)。
         try { AutoStartManager.RefreshIfEnabled(); } catch { /* 忽略 */ }
 

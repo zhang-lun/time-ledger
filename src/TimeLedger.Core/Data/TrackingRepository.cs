@@ -545,6 +545,308 @@ public sealed class TrackingRepository
         cmd.ExecuteNonQuery();
     }
 
+    /// <summary>关注(track_mode=ALWAYS)应用的所有 exe 路径(用于统计无窗口的后台关注进程)。</summary>
+    public IReadOnlyList<string> GetAlwaysExePaths()
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT DISTINCT e.exe_path
+            FROM   executable e JOIN app a ON a.id = e.app_id
+            WHERE  a.track_mode = 'ALWAYS' AND e.exe_path IS NOT NULL;
+            """;
+        var list = new List<string>();
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+            if (!r.IsDBNull(0)) list.Add(r.GetString(0));
+        return list;
+    }
+
+    /// <summary>某关注应用的附件列表(额外文件路径,按添加顺序)。</summary>
+    public IReadOnlyList<Attachment> GetAttachments(long appId)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT id, app_id, name, path FROM app_attachment WHERE app_id = $app ORDER BY sort_order, id;";
+        cmd.Parameters.AddWithValue("$app", appId);
+        var list = new List<Attachment>();
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+            list.Add(new Attachment(r.GetInt64(0), r.GetInt64(1), r.GetString(2), r.GetString(3)));
+        return list;
+    }
+
+    /// <summary>为某应用添加一个附件,返回新行 id。</summary>
+    public long AddAttachment(long appId, string name, string path)
+    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO app_attachment (app_id, name, path, created_at, sort_order)
+            VALUES ($app, $name, $path, $now,
+                    (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM app_attachment WHERE app_id = $app));
+            SELECT last_insert_rowid();
+            """;
+        cmd.Parameters.AddWithValue("$app", appId);
+        cmd.Parameters.AddWithValue("$name", name);
+        cmd.Parameters.AddWithValue("$path", path);
+        cmd.Parameters.AddWithValue("$now", now);
+        return (long)cmd.ExecuteScalar()!;
+    }
+
+    /// <summary>重命名一个附件的显示名。</summary>
+    public void RenameAttachment(long id, string name)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE app_attachment SET name = $name WHERE id = $id;";
+        cmd.Parameters.AddWithValue("$name", name);
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.ExecuteNonQuery();
+    }
+
+    /// <summary>删除一个附件。</summary>
+    public void RemoveAttachment(long id)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "DELETE FROM app_attachment WHERE id = $id;";
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.ExecuteNonQuery();
+    }
+
+    /// <summary>按给定的 id 顺序重排某应用的附件(写 sort_order = 序号)。</summary>
+    public void SetAttachmentOrder(IReadOnlyList<long> orderedIds)
+    {
+        using var conn = _db.OpenConnection();
+        using var tx = conn.BeginTransaction();
+        for (int i = 0; i < orderedIds.Count; i++)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = "UPDATE app_attachment SET sort_order = $o WHERE id = $id;";
+            cmd.Parameters.AddWithValue("$o", i);
+            cmd.Parameters.AddWithValue("$id", orderedIds[i]);
+            cmd.ExecuteNonQuery();
+        }
+        tx.Commit();
+    }
+
+    /// <summary>读取某 exe 路径已缓存的图标 PNG(取任一有图标的匹配行);无则返回 null。</summary>
+    public byte[]? GetIconByExePath(string? exePath)
+    {
+        if (string.IsNullOrWhiteSpace(exePath)) return null;
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT icon_png FROM executable WHERE exe_path = $p AND icon_png IS NOT NULL LIMIT 1;";
+        cmd.Parameters.AddWithValue("$p", exePath);
+        var res = cmd.ExecuteScalar();
+        return res is byte[] bytes ? bytes : null;
+    }
+
+    /// <summary>把提取到的图标 PNG 缓存到匹配该路径且尚无图标的 executable 行(幂等)。</summary>
+    public void SaveIconByExePath(string? exePath, byte[] png)
+    {
+        if (string.IsNullOrWhiteSpace(exePath) || png.Length == 0) return;
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE executable SET icon_png = $png WHERE exe_path = $p AND icon_png IS NULL;";
+        cmd.Parameters.AddWithValue("$png", png);
+        cmd.Parameters.AddWithValue("$p", exePath);
+        cmd.ExecuteNonQuery();
+    }
+
+    /// <summary>
+    /// 导出全部数据为一个自描述数据包(见 docs/DESIGN.md §12.6)。
+    /// app/executable 用其本机 id 作为文件内引用键,segment 携带全局 uuid;导入端据此重映射。
+    /// </summary>
+    public ExportBundle Export()
+    {
+        var bundle = new ExportBundle
+        {
+            Schema = 1,
+            ExportedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+            SourceDevice = GetSetting("device_id") ?? string.Empty,
+        };
+        using var conn = _db.OpenConnection();
+
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT id, display_name, track_mode, is_hidden, created_at FROM app;";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+                bundle.Apps.Add(new ExportApp
+                {
+                    Id = r.GetInt64(0),
+                    DisplayName = r.GetString(1),
+                    TrackMode = r.GetString(2),
+                    IsHidden = r.GetInt64(3) != 0,
+                    CreatedAt = r.GetInt64(4),
+                });
+        }
+
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT id, app_id, fingerprint, exe_name, exe_path, file_description, company, product_name, first_seen, last_seen, icon_png
+                FROM executable;
+                """;
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+                bundle.Executables.Add(new ExportExecutable
+                {
+                    Id = r.GetInt64(0),
+                    AppId = r.GetInt64(1),
+                    Fingerprint = r.GetString(2),
+                    ExeName = r.GetString(3),
+                    ExePath = r.IsDBNull(4) ? null : r.GetString(4),
+                    FileDescription = r.IsDBNull(5) ? null : r.GetString(5),
+                    Company = r.IsDBNull(6) ? null : r.GetString(6),
+                    ProductName = r.IsDBNull(7) ? null : r.GetString(7),
+                    FirstSeen = r.GetInt64(8),
+                    LastSeen = r.GetInt64(9),
+                    IconPng = r.IsDBNull(10) ? null : (byte[])r.GetValue(10),
+                });
+        }
+
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT uuid, executable_id, run_start, start_ts, end_ts, fg_seconds, bg_seconds, device_id, synthetic
+                FROM usage_segment;
+                """;
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+                bundle.Segments.Add(new ExportSegment
+                {
+                    Uuid = r.GetString(0),
+                    ExecutableId = r.GetInt64(1),
+                    RunStart = r.GetInt64(2),
+                    StartTs = r.GetInt64(3),
+                    EndTs = r.GetInt64(4),
+                    FgSeconds = r.GetInt64(5),
+                    BgSeconds = r.GetInt64(6),
+                    DeviceId = r.IsDBNull(7) ? string.Empty : r.GetString(7),
+                    Synthetic = r.GetInt64(8) != 0,
+                });
+        }
+
+        return bundle;
+    }
+
+    /// <summary>
+    /// 导入合并一个数据包(纯追加,见 docs/DESIGN.md §12.6)。对齐规则:
+    /// executable 按 <c>fingerprint</c>(完整路径)——命中则复用本机应用,未命中则新建 app + executable;
+    /// segment 按全局 <c>uuid</c> 去重(<c>ON CONFLICT DO NOTHING</c>),整体单事务、幂等。
+    /// </summary>
+    public ImportResult Import(ExportBundle bundle)
+    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        int newApps = 0, newExes = 0, matchedExes = 0, newSegs = 0, skipSegs = 0;
+
+        var appById = new Dictionary<long, ExportApp>();
+        foreach (var a in bundle.Apps) appById[a.Id] = a;
+        var appIdMap = new Dictionary<long, long>();  // 数据包 app id -> 本机新建 app id
+        var exeIdMap = new Dictionary<long, long>();  // 数据包 exe id -> 本机 exe id
+
+        using var conn = _db.OpenConnection();
+        using var tx = conn.BeginTransaction();
+
+        foreach (var e in bundle.Executables)
+        {
+            using (var find = conn.CreateCommand())
+            {
+                find.Transaction = tx;
+                find.CommandText = "SELECT id FROM executable WHERE fingerprint = $fp LIMIT 1;";
+                find.Parameters.AddWithValue("$fp", e.Fingerprint);
+                var res = find.ExecuteScalar();
+                if (res is not null and not DBNull)
+                {
+                    exeIdMap[e.Id] = (long)res;     // 路径完全相同 → 复用本机应用
+                    matchedExes++;
+                    continue;
+                }
+            }
+
+            var localAppId = EnsureImportedApp(conn, tx, appById, appIdMap, e.AppId, now, ref newApps);
+            using (var ins = conn.CreateCommand())
+            {
+                ins.Transaction = tx;
+                ins.CommandText = """
+                    INSERT INTO executable
+                        (app_id, fingerprint, exe_name, exe_path, file_description, company, product_name, first_seen, last_seen, icon_png)
+                    VALUES ($app, $fp, $name, $path, $desc, $company, $product, $fs, $ls, $icon);
+                    SELECT last_insert_rowid();
+                    """;
+                ins.Parameters.AddWithValue("$app", localAppId);
+                ins.Parameters.AddWithValue("$fp", e.Fingerprint);
+                ins.Parameters.AddWithValue("$name", e.ExeName);
+                ins.Parameters.AddWithValue("$path", (object?)e.ExePath ?? DBNull.Value);
+                ins.Parameters.AddWithValue("$desc", (object?)e.FileDescription ?? DBNull.Value);
+                ins.Parameters.AddWithValue("$company", (object?)e.Company ?? DBNull.Value);
+                ins.Parameters.AddWithValue("$product", (object?)e.ProductName ?? DBNull.Value);
+                ins.Parameters.AddWithValue("$fs", e.FirstSeen);
+                ins.Parameters.AddWithValue("$ls", e.LastSeen);
+                ins.Parameters.AddWithValue("$icon", (object?)e.IconPng ?? DBNull.Value);
+                exeIdMap[e.Id] = (long)ins.ExecuteScalar()!;
+            }
+            newExes++;
+        }
+
+        foreach (var s in bundle.Segments)
+        {
+            if (!exeIdMap.TryGetValue(s.ExecutableId, out var localExeId))
+                continue;  // 段引用不到 executable(数据包不完整)→ 跳过
+            using var ins = conn.CreateCommand();
+            ins.Transaction = tx;
+            ins.CommandText = """
+                INSERT OR IGNORE INTO usage_segment
+                    (uuid, executable_id, run_start, start_ts, end_ts, fg_seconds, bg_seconds, device_id, synthetic)
+                VALUES ($uuid, $exe, $run, $start, $end, $fg, $bg, $dev, $syn);
+                """;
+            ins.Parameters.AddWithValue("$uuid", s.Uuid);
+            ins.Parameters.AddWithValue("$exe", localExeId);
+            ins.Parameters.AddWithValue("$run", s.RunStart);
+            ins.Parameters.AddWithValue("$start", s.StartTs);
+            ins.Parameters.AddWithValue("$end", s.EndTs);
+            ins.Parameters.AddWithValue("$fg", s.FgSeconds);
+            ins.Parameters.AddWithValue("$bg", s.BgSeconds);
+            ins.Parameters.AddWithValue("$dev", s.DeviceId ?? string.Empty);
+            ins.Parameters.AddWithValue("$syn", s.Synthetic ? 1 : 0);
+            if (ins.ExecuteNonQuery() > 0) newSegs++; else skipSegs++;
+        }
+
+        tx.Commit();
+        return new ImportResult(newSegs, skipSegs, newApps, newExes, matchedExes);
+    }
+
+    /// <summary>为导入的新指纹按需建立本机 app(同一数据包 app 只建一次),返回本机 app id。</summary>
+    private static long EnsureImportedApp(
+        SqliteConnection conn, SqliteTransaction tx,
+        Dictionary<long, ExportApp> appById, Dictionary<long, long> appIdMap,
+        long bundleAppId, long now, ref int newApps)
+    {
+        if (appIdMap.TryGetValue(bundleAppId, out var existing)) return existing;
+
+        appById.TryGetValue(bundleAppId, out var a);
+        using var ins = conn.CreateCommand();
+        ins.Transaction = tx;
+        ins.CommandText = """
+            INSERT INTO app (display_name, track_mode, is_hidden, created_at)
+            VALUES ($name, $mode, $hidden, $created);
+            SELECT last_insert_rowid();
+            """;
+        ins.Parameters.AddWithValue("$name", string.IsNullOrWhiteSpace(a?.DisplayName) ? "Imported" : a!.DisplayName);
+        ins.Parameters.AddWithValue("$mode", string.IsNullOrWhiteSpace(a?.TrackMode) ? "DEFAULT" : a!.TrackMode);
+        ins.Parameters.AddWithValue("$hidden", a?.IsHidden == true ? 1 : 0);
+        ins.Parameters.AddWithValue("$created", a is { CreatedAt: > 0 } ? a.CreatedAt : now);
+        var id = (long)ins.ExecuteScalar()!;
+        appIdMap[bundleAppId] = id;
+        newApps++;
+        return id;
+    }
+
     private static void TouchExecutable(SqliteConnection conn, SqliteTransaction tx, long exeId, string? exePath, long now)
     {
         using var cmd = conn.CreateCommand();

@@ -18,7 +18,14 @@ public interface IAppRow
     long AppId { get; }
 }
 
-public sealed partial class LiveRowVm : ObservableObject, IAppRow
+/// <summary>可内联重命名的行(实时页与关注页共用同一套重命名逻辑)。</summary>
+public interface IEditableRow : IAppRow
+{
+    string DisplayName { get; set; }
+    bool IsEditing { get; set; }
+}
+
+public sealed partial class LiveRowVm : ObservableObject, IEditableRow
 {
     public long AppId { get; }
     public LiveRowVm(long appId) => AppId = appId;
@@ -28,9 +35,11 @@ public sealed partial class LiveRowVm : ObservableObject, IAppRow
     [ObservableProperty] private bool _isTracked;
     [ObservableProperty] private string _thisRun = "";
     [ObservableProperty] private string _cumulative = "";
+    [ObservableProperty] private string? _exePath;
+    [ObservableProperty] private bool _isEditing;
 }
 
-public sealed partial class WhitelistRowVm : ObservableObject, IAppRow
+public sealed partial class WhitelistRowVm : ObservableObject, IEditableRow
 {
     public long AppId { get; }
     public WhitelistRowVm(long appId) => AppId = appId;
@@ -45,6 +54,44 @@ public sealed partial class WhitelistRowVm : ObservableObject, IAppRow
     [ObservableProperty] private long _lastUsedTs;
     [ObservableProperty] private string? _exePath;
     [ObservableProperty] private bool _isEditing;
+
+    /// <summary>该应用的附件(额外文件路径),用于右键子菜单快速打开。</summary>
+    public ObservableCollection<AttachmentVm> Attachments { get; } = new();
+}
+
+/// <summary>一个附件项:显示名 + 文件路径,自带「打开」命令。</summary>
+public sealed partial class AttachmentVm : ObservableObject
+{
+    public long Id { get; init; }
+
+    [ObservableProperty] private string _name = "";
+    [ObservableProperty] private string _path = "";
+
+    public CommunityToolkit.Mvvm.Input.IRelayCommand OpenCommand { get; }
+
+    public AttachmentVm() => OpenCommand = new RelayCommand(Open);
+
+    private void Open()
+    {
+        if (string.IsNullOrWhiteSpace(Path) || !System.IO.File.Exists(Path))
+        {
+            System.Windows.MessageBox.Show(
+                $"文件不存在:\n{Path}", "Time Ledger",
+                System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Information);
+            return;
+        }
+        try
+        {
+            System.Diagnostics.Process.Start(
+                new System.Diagnostics.ProcessStartInfo(Path) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show(
+                $"无法打开:{ex.Message}", "Time Ledger",
+                System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Error);
+        }
+    }
 }
 
 public sealed record BlacklistRowVm(long AppId, ImageSource? Icon, string DisplayName) : IAppRow;
@@ -108,6 +155,7 @@ public sealed partial class MainViewModel : ObservableObject
         _launcher = launcher;
         _runContext = runContext;
         DbPath = db.DbPath;
+        SelectedTab = 1;   // 默认打开「关注」页
 
         // 配置项:开机自启(读注册表)、关闭按钮行为(读设置,默认最小化到托盘)。
         _autoStart = AutoStartManager.IsEnabled();
@@ -203,10 +251,11 @@ public sealed partial class MainViewModel : ObservableObject
             if (byId.TryGetValue(u.AppId, out var item))
             {
                 item.Icon = IconLoader.Load(u.ExePath);
-                item.DisplayName = u.DisplayName;
+                if (!item.IsEditing) item.DisplayName = u.DisplayName;
                 item.IsTracked = u.Mode == TrackMode.Always;
                 item.ThisRun = Format(thisRun);
                 item.Cumulative = Format(cumulative);
+                item.ExePath = u.ExePath;
             }
             else
             {
@@ -217,12 +266,13 @@ public sealed partial class MainViewModel : ObservableObject
                     IsTracked = u.Mode == TrackMode.Always,
                     ThisRun = Format(thisRun),
                     Cumulative = Format(cumulative),
+                    ExePath = u.ExePath,
                 });
             }
         }
 
         for (int i = LiveRows.Count - 1; i >= 0; i--)
-            if (!seen.Contains(LiveRows[i].AppId)) LiveRows.RemoveAt(i);
+            if (!seen.Contains(LiveRows[i].AppId) && !LiveRows[i].IsEditing) LiveRows.RemoveAt(i);
     }
 
     // 强制刷新:清空并按「关注优先 + 用量降序」重排。
@@ -246,6 +296,7 @@ public sealed partial class MainViewModel : ObservableObject
                 IsTracked = u.Mode == TrackMode.Always,
                 ThisRun = Format(thisRun),
                 Cumulative = Format(cumulative),
+                ExePath = u.ExePath,
             });
         }
     }
@@ -291,7 +342,7 @@ public sealed partial class MainViewModel : ObservableObject
             }
             else
             {
-                WhitelistRows.Add(new WhitelistRowVm(a.AppId)
+                var row = new WhitelistRowVm(a.AppId)
                 {
                     Icon = IconLoader.Load(a.ExePath),
                     DisplayName = a.DisplayName,
@@ -302,7 +353,9 @@ public sealed partial class MainViewModel : ObservableObject
                     LastUsedTs = lastUsedTs,
                     LastUsed = FormatRelative(lastUsedTs, now),
                     ExePath = a.ExePath,
-                });
+                };
+                LoadAttachments(row);
+                WhitelistRows.Add(row);
             }
         }
 
@@ -354,15 +407,138 @@ public sealed partial class MainViewModel : ObservableObject
         RefreshBlacklist();
     }
 
+    // 导出全部数据为 .tljson 文件(见 docs/DESIGN.md §12.6)。
+    [RelayCommand]
+    private void ExportData()
+    {
+        var dialog = new Microsoft.Win32.SaveFileDialog
+        {
+            Title = "导出数据",
+            Filter = "Time Ledger 数据 (*.tljson)|*.tljson|JSON (*.json)|*.json",
+            FileName = $"time-ledger-{DateTime.Now:yyyyMMdd-HHmmss}.tljson",
+        };
+        if (dialog.ShowDialog() != true) return;
+
+        try
+        {
+            var bundle = _repo.Export();
+            var json = System.Text.Json.JsonSerializer.Serialize(bundle, new System.Text.Json.JsonSerializerOptions
+            {
+                WriteIndented = true,
+                Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+            });
+            System.IO.File.WriteAllText(dialog.FileName, json);
+            System.Windows.MessageBox.Show(
+                $"已导出 {bundle.Apps.Count} 个应用、{bundle.Segments.Count} 段使用记录。",
+                "Time Ledger", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Information);
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show(
+                $"导出失败:{ex.Message}", "Time Ledger",
+                System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Error);
+        }
+    }
+
+    // 从 .tljson 文件导入数据(纯追加,按路径对齐,段按 uuid 去重,幂等)。
+    [RelayCommand]
+    private void ImportData()
+    {
+        var dialog = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = "导入数据",
+            Filter = "Time Ledger 数据 (*.tljson;*.json)|*.tljson;*.json|所有文件 (*.*)|*.*",
+        };
+        if (dialog.ShowDialog() != true) return;
+
+        try
+        {
+            var json = System.IO.File.ReadAllText(dialog.FileName);
+            var bundle = System.Text.Json.JsonSerializer.Deserialize<ExportBundle>(json);
+            if (bundle is null)
+            {
+                System.Windows.MessageBox.Show(
+                    "文件内容无法解析。", "Time Ledger",
+                    System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Warning);
+                return;
+            }
+
+            var result = _repo.Import(bundle);
+            _live.InvalidateTrackModeCache();
+            Refresh();
+            System.Windows.MessageBox.Show(
+                $"导入完成:\n新增 {result.NewSegments} 段,跳过重复 {result.SkippedSegments} 段。\n" +
+                $"新建 {result.NewApps} 个应用,并入现有 {result.MatchedExecutables} 个程序。",
+                "Time Ledger", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Information);
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show(
+                $"导入失败:{ex.Message}", "Time Ledger",
+                System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Error);
+        }
+    }
+
     // 进入内联编辑状态(由视图提供 TextBox 并在回车/失焦时提交)。
     [RelayCommand]
     private void RenameApp(object? row)
     {
-        if (row is WhitelistRowVm w) w.IsEditing = true;
+        if (row is IEditableRow e) e.IsEditing = true;
     }
 
+    // 从数据库把某关注行的附件加载到其 Attachments 集合(供右键子菜单展示)。
+    private void LoadAttachments(WhitelistRowVm row)
+    {
+        row.Attachments.Clear();
+        foreach (var att in _repo.GetAttachments(row.AppId))
+            row.Attachments.Add(new AttachmentVm { Id = att.Id, Name = att.Name, Path = att.Path });
+    }
+
+    // 以下附件操作由「附件」子菜单的代码后置直接调用(轻量,不开独立窗口)。
+
+    public void AddAttachmentFor(WhitelistRowVm row)
+    {
+        var dlg = new Microsoft.Win32.OpenFileDialog { Title = "选择要添加的文件" };
+        if (dlg.ShowDialog() != true) return;
+        _repo.AddAttachment(row.AppId, System.IO.Path.GetFileName(dlg.FileName), dlg.FileName);
+        LoadAttachments(row);
+    }
+
+    public void RenameAttachmentFor(WhitelistRowVm row, AttachmentVm att)
+    {
+        var name = Microsoft.VisualBasic.Interaction.InputBox("附件名称:", "重命名", att.Name);
+        if (string.IsNullOrWhiteSpace(name)) return;
+        _repo.RenameAttachment(att.Id, name.Trim());
+        LoadAttachments(row);
+    }
+
+    public void DeleteAttachmentFor(WhitelistRowVm row, AttachmentVm att)
+    {
+        if (System.Windows.MessageBox.Show(
+                $"删除附件「{att.Name}」?(不会删除原文件)", "Time Ledger",
+                System.Windows.MessageBoxButton.OKCancel, System.Windows.MessageBoxImage.Warning)
+            != System.Windows.MessageBoxResult.OK)
+            return;
+        _repo.RemoveAttachment(att.Id);
+        LoadAttachments(row);
+    }
+
+    /// <summary>把某附件在该行内上移(dir=-1)/下移(dir=+1),并持久化顺序。</summary>
+    public void MoveAttachment(WhitelistRowVm row, AttachmentVm att, int dir)
+    {
+        var idx = row.Attachments.IndexOf(att);
+        var ni = idx + dir;
+        if (idx < 0 || ni < 0 || ni >= row.Attachments.Count) return;
+        row.Attachments.Move(idx, ni);
+        _repo.SetAttachmentOrder(row.Attachments.Select(a => a.Id).ToList());
+    }
+
+    /// <summary>拖动重排后按当前内存顺序持久化(供拖拽结束时调用)。</summary>
+    public void PersistAttachmentOrder(WhitelistRowVm row)
+        => _repo.SetAttachmentOrder(row.Attachments.Select(a => a.Id).ToList());
+
     // 提交重命名:写入 app.display_name,不动指纹与统计。下次启动/展示均用新名。
-    public void CommitRename(WhitelistRowVm row, string? newName)
+    public void CommitRename(IEditableRow row, string? newName)
     {
         if (!row.IsEditing) return;
         row.IsEditing = false;
@@ -371,20 +547,23 @@ public sealed partial class MainViewModel : ObservableObject
         if (string.IsNullOrWhiteSpace(name))
         {
             RefreshWhitelist(); // 空名无效,恢复原显示
+            RefreshLive();
             return;
         }
 
         row.DisplayName = name;
         _repo.RenameApp(row.AppId, name);
-        RefreshLive(); // 同步实时页的显示名
+        RefreshWhitelist();
+        RefreshLive(); // 同步实时页/关注页的显示名
     }
 
     // 取消编辑:丢弃未保存的输入,恢复为库中名称。
-    public void CancelRename(WhitelistRowVm row)
+    public void CancelRename(IEditableRow row)
     {
         if (!row.IsEditing) return;
         row.IsEditing = false;
         RefreshWhitelist();
+        RefreshLive();
     }
 
     // 双击关注列表:用该应用记录的可执行路径启动程序。
@@ -418,8 +597,8 @@ public sealed partial class MainViewModel : ObservableObject
     [RelayCommand]
     private void ShowDetails(object? row)
     {
-        if (row is not WhitelistRowVm w) return;
-        var details = _repo.GetAppDetails(w.AppId);
+        if (row is not IAppRow r) return;
+        var details = _repo.GetAppDetails(r.AppId);
         if (details is null) return;
         new AppDetailsWindow(details)
         {
@@ -431,8 +610,13 @@ public sealed partial class MainViewModel : ObservableObject
     [RelayCommand]
     private void OpenFolder(object? row)
     {
-        if (row is not WhitelistRowVm w) return;
-        if (string.IsNullOrWhiteSpace(w.ExePath) || !System.IO.File.Exists(w.ExePath))
+        var exePath = row switch
+        {
+            WhitelistRowVm w => w.ExePath,
+            LiveRowVm l => l.ExePath,
+            _ => null,
+        };
+        if (string.IsNullOrWhiteSpace(exePath) || !System.IO.File.Exists(exePath))
         {
             System.Windows.MessageBox.Show(
                 "可执行文件不存在,无法定位。", "Time Ledger",
@@ -440,7 +624,7 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
         System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
-            "explorer.exe", $"/select,\"{w.ExePath}\"") { UseShellExecute = true });
+            "explorer.exe", $"/select,\"{exePath}\"") { UseShellExecute = true });
     }
 
     // 修改路径:手动改绑该应用统计的 exe 路径(MOD 换目录后修正)。
@@ -626,6 +810,9 @@ public sealed partial class MainViewModel : ObservableObject
         if (lane is not TimelineLaneVm l) return;
         LoadDailyBreakdown(l.AppId, l.DisplayName);
     }
+
+    /// <summary>点击时间轴空白处:取消当前选中的应用,隐藏当天使用时段面板。</summary>
+    public void ClearLaneSelection() => ClearDailyBreakdown();
 
     private void LoadDailyBreakdown(long appId, string name)
     {

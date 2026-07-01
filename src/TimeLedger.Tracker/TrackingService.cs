@@ -54,6 +54,10 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
     private DateTime _lastFlush;
     private DateTime _lastCacheRefresh;
 
+    // 关注(ALWAYS)应用的 exe 路径集(小写),用于统计无窗口的后台关注进程;dirty 时强制刷新。
+    private readonly HashSet<string> _alwaysPaths = new();
+    private volatile bool _alwaysPathsDirty = true;
+
     public TrackingService(
         TrackingRepository repo,
         TrackingOptions options,
@@ -116,6 +120,13 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
         {
             lock (_lock) _cache.Clear();
             _lastCacheRefresh = now;
+            _alwaysPathsDirty = true;   // 顺带刷新关注路径集
+        }
+
+        if (_alwaysPathsDirty)
+        {
+            RefreshAlwaysPaths();
+            _alwaysPathsDirty = false;
         }
 
         if (!gap)
@@ -132,8 +143,10 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
                 fgAppId = Account(fgr, elapsed, 0, fg.ExePath);
             }
 
-            // 记录所有"带主窗口"的进程(含最小化)。
-            foreach (var w in ProcessFingerprinter.EnumerateWindowed())
+            // 记录所有"带主窗口"的进程(含最小化),外加无窗口但命中关注路径的进程。
+            HashSet<string> alwaysSnapshot;
+            lock (_lock) alwaysSnapshot = new HashSet<string>(_alwaysPaths);
+            foreach (var w in ProcessFingerprinter.EnumerateTracked(alwaysSnapshot))
             {
                 if (Resolve(w) is not { } r) continue;
                 _procResolved[(int)w.ProcessId] = (r.ExeId, r.AppId, r.Mode, r.Name, w.ExePath, w.StartTicks);
@@ -391,8 +404,28 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
         }
     }
 
+    /// <summary>从数据库刷新「关注应用的 exe 路径集」(小写),供无窗口后台进程匹配。</summary>
+    private void RefreshAlwaysPaths()
+    {
+        try
+        {
+            var paths = _repo.GetAlwaysExePaths();
+            lock (_lock)
+            {
+                _alwaysPaths.Clear();
+                foreach (var p in paths)
+                    if (!string.IsNullOrWhiteSpace(p)) _alwaysPaths.Add(p.ToLowerInvariant());
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "刷新关注路径失败");
+        }
+    }
+
     public void InvalidateTrackModeCache()
     {
+        _alwaysPathsDirty = true;
         lock (_lock)
         {
             _cache.Clear();
@@ -414,6 +447,7 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
 
     public void ApplyTrackMode(long appId, TrackMode mode)
     {
+        _alwaysPathsDirty = true;
         lock (_lock)
         {
             _modeOverrides[appId] = mode;

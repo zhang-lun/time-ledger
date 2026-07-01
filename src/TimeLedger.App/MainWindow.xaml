@@ -309,6 +309,16 @@
                                     <MenuItem Header="加入忽略(不再显示)"
                                               Command="{Binding PlacementTarget.Tag.AddBlacklistCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
                                               CommandParameter="{Binding PlacementTarget.SelectedItem, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+                                    <Separator />
+                                    <MenuItem Header="详情"
+                                              Command="{Binding PlacementTarget.Tag.ShowDetailsCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
+                                              CommandParameter="{Binding PlacementTarget.SelectedItem, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+                                    <MenuItem Header="打开文件位置"
+                                              Command="{Binding PlacementTarget.Tag.OpenFolderCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
+                                              CommandParameter="{Binding PlacementTarget.SelectedItem, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+                                    <MenuItem Header="重命名"
+                                              Command="{Binding PlacementTarget.Tag.RenameAppCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
+                                              CommandParameter="{Binding PlacementTarget.SelectedItem, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
                                 </ContextMenu>
                             </DataGrid.ContextMenu>
                             <DataGrid.Columns>
@@ -318,7 +328,14 @@
                                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                                 <Image Source="{Binding Icon}" Width="18" Height="18" Margin="0,0,9,0"
                                                        VerticalAlignment="Center" RenderOptions.BitmapScalingMode="HighQuality" />
-                                                <TextBlock Text="{Binding DisplayName}" Style="{StaticResource AppNameCell}" />
+                                                <TextBlock Text="{Binding DisplayName}" Style="{StaticResource AppNameCell}"
+                                                           Visibility="{Binding IsEditing, Converter={StaticResource InvBoolToVis}}" />
+                                                <TextBox Text="{Binding DisplayName, UpdateSourceTrigger=PropertyChanged}"
+                                                         Tag="{Binding}" MinWidth="140" VerticalAlignment="Center"
+                                                         VerticalContentAlignment="Center" Padding="4,1"
+                                                         Visibility="{Binding IsEditing, Converter={StaticResource BoolToVis}}"
+                                                         KeyDown="RenameBox_KeyDown" LostFocus="RenameBox_LostFocus"
+                                                         IsVisibleChanged="RenameBox_IsVisibleChanged" />
                                             </StackPanel>
                                         </DataTemplate>
                                     </DataGridTemplateColumn.CellTemplate>
@@ -373,6 +390,10 @@
                                     <MenuItem Header="修改路径"
                                               Command="{Binding PlacementTarget.Tag.RetargetPathCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
                                               CommandParameter="{Binding PlacementTarget.SelectedItem, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+                                    <Separator />
+                                    <MenuItem Header="附件" SubmenuOpened="AttachmentsMenu_SubmenuOpened">
+                                        <MenuItem Header="(加载…)" />
+                                    </MenuItem>
                                     <Separator />
                                     <MenuItem Header="取消关注(恢复默认)"
                                               Command="{Binding PlacementTarget.Tag.ResetToDefaultCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
@@ -513,7 +534,7 @@
                         </Border>
 
                         <!-- 主体:时间轴(自适应宽度,0~24 点铺满轨道,默认窗口即可看全) -->
-                        <DockPanel>
+                        <DockPanel Background="Transparent" PreviewMouseDown="TimelineBody_PreviewMouseDown">
                             <!-- 小时刻度尺:[150 名称列][自适应轨道];探针量取轨道真实宽度写回 VM -->
                             <Grid DockPanel.Dock="Top" Margin="0,0,0,4">
                                 <Grid.ColumnDefinitions>
@@ -628,6 +649,16 @@
                         <TextBlock Text="{Binding SamplingInfo}" Foreground="#6B7280" />
                         <TextBlock Text="数据库位置" FontWeight="SemiBold" Foreground="#374151" Margin="0,18,0,4" />
                         <TextBlock Text="{Binding DbPath}" TextWrapping="Wrap" Foreground="#6B7280" />
+
+                        <TextBlock Text="数据导入 / 导出" FontWeight="SemiBold" Foreground="#374151" Margin="0,18,0,4" />
+                        <TextBlock Text="导出全部使用记录为文件,可在另一台电脑上导入合并。导入为纯追加,按可执行文件完整路径对齐(路径相同才算同一应用),重复记录自动去重。"
+                                   TextWrapping="Wrap" Foreground="#6B7280" Margin="0,0,0,8" />
+                        <StackPanel Orientation="Horizontal">
+                            <Button Content="导出数据…" Command="{Binding ExportDataCommand}"
+                                    Padding="16,8" Margin="0,0,10,0" Cursor="Hand" />
+                            <Button Content="导入数据…" Command="{Binding ImportDataCommand}"
+                                    Padding="16,8" Cursor="Hand" />
+                        </StackPanel>
                     </StackPanel>
                 </Border>
             </TabItem>

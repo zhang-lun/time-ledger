@@ -142,6 +142,22 @@ public sealed class Database
             }
             SetSetting(conn, "migrated_v6", "1");
         }
+
+        // v7:为 executable 增加图标列(缓存 exe 图标 PNG,支持重启/跨机导入后仍能显示)。
+        if (!ColumnExists(conn, "executable", "icon_png"))
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "ALTER TABLE executable ADD COLUMN icon_png BLOB;";
+            cmd.ExecuteNonQuery();
+        }
+
+        // v8:附件排序列。
+        if (!ColumnExists(conn, "app_attachment", "sort_order"))
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "ALTER TABLE app_attachment ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;";
+            cmd.ExecuteNonQuery();
+        }
     }
 
     /// <summary>返回 sqlite_master 中某对象的类型(table/view/index...);不存在返回 null。</summary>
@@ -238,7 +254,8 @@ public sealed class Database
             company          TEXT,
             product_name     TEXT,
             first_seen       INTEGER NOT NULL,
-            last_seen        INTEGER NOT NULL
+            last_seen        INTEGER NOT NULL,
+            icon_png         BLOB
         );
 
         -- 事实源:一段连续使用一行(见 docs/DESIGN.md §12)。不可变。
@@ -275,5 +292,14 @@ public sealed class Database
             working_dir  TEXT,
             created_at   INTEGER NOT NULL,
             last_used    INTEGER
+        );
+
+        CREATE TABLE IF NOT EXISTS app_attachment (
+            id         INTEGER PRIMARY KEY,
+            app_id     INTEGER NOT NULL REFERENCES app(id),
+            name       TEXT    NOT NULL,
+            path       TEXT    NOT NULL,
+            created_at INTEGER NOT NULL,
+            sort_order INTEGER NOT NULL DEFAULT 0
         );";
 }

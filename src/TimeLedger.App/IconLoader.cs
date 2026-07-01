@@ -4,14 +4,24 @@ using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using TimeLedger.Core.Data;
 using Drawing = System.Drawing;
 
 namespace TimeLedger.App;
 
-/// <summary>从可执行文件提取图标并缓存为 WPF ImageSource。</summary>
+/// <summary>
+/// 从可执行文件提取图标并缓存为 WPF ImageSource。三级取图:
+/// 内存缓存 → 数据库缓存(<see cref="TrackingRepository"/> 的 icon_png)→ 从 exe 文件提取。
+/// 首次从文件提取后会把 PNG 落库,这样重启后无需重复提取,且跨机导入的记录即使本机
+/// 缺少该 exe 也能显示图标(DB 缓存命中优先于文件是否存在)。
+/// </summary>
 public static class IconLoader
 {
     private static readonly ConcurrentDictionary<string, ImageSource?> Cache = new();
+    private static TrackingRepository? _repo;
+
+    /// <summary>注入仓储以启用数据库图标缓存(在宿主启动后调用一次)。</summary>
+    public static void Initialize(TrackingRepository repo) => _repo = repo;
 
     // 取不到真实图标时的通用占位图标(系统默认应用图标)。
     private static readonly Lazy<ImageSource?> Placeholder = new(() =>
@@ -30,26 +40,85 @@ public static class IconLoader
         }
     });
 
-    /// <summary>按 exe 路径取图标(缓存);取不到则返回通用占位图标。</summary>
+    /// <summary>按 exe 路径取图标(三级缓存);取不到则返回通用占位图标。</summary>
     public static ImageSource? Load(string? exePath)
     {
         if (string.IsNullOrWhiteSpace(exePath)) return Placeholder.Value;
-        return Cache.GetOrAdd(exePath, Extract) ?? Placeholder.Value;
+        return Cache.GetOrAdd(exePath, Resolve) ?? Placeholder.Value;
     }
 
-    private static ImageSource? Extract(string path)
+    private static ImageSource? Resolve(string path)
+    {
+        // 1) 数据库缓存(含跨机导入携带的图标):即便本机没有该文件也能显示。
+        try
+        {
+            var png = _repo?.GetIconByExePath(path);
+            if (png is { Length: > 0 } && Decode(png) is { } fromDb)
+                return fromDb;
+        }
+        catch { /* 忽略,继续尝试从文件提取 */ }
+
+        // 2) 从 exe 文件提取,成功则落库供下次/其它机复用。
+        var extracted = Extract(path);
+        if (extracted.Source is { } src)
+        {
+            try { if (extracted.Png is { Length: > 0 }) _repo?.SaveIconByExePath(path, extracted.Png); }
+            catch { /* 落库失败不影响显示 */ }
+            return src;
+        }
+        return null;
+    }
+
+    private static (ImageSource? Source, byte[]? Png) Extract(string path)
     {
         try
         {
-            if (!File.Exists(path)) return null;
+            if (!File.Exists(path)) return (null, null);
             using var icon = Drawing.Icon.ExtractAssociatedIcon(path);
-            if (icon is null) return null;
+            if (icon is null) return (null, null);
             var src = Imaging.CreateBitmapSourceFromHIcon(
                 icon.Handle,
                 Int32Rect.Empty,
                 BitmapSizeOptions.FromEmptyOptions());
             src.Freeze();   // 跨线程安全
-            return src;
+            return (src, Encode(src));
+        }
+        catch
+        {
+            return (null, null);
+        }
+    }
+
+    /// <summary>把 BitmapSource 编码为 PNG 字节。</summary>
+    private static byte[]? Encode(BitmapSource src)
+    {
+        try
+        {
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(src));
+            using var ms = new MemoryStream();
+            encoder.Save(ms);
+            return ms.ToArray();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>把 PNG 字节解码为可冻结的 ImageSource。</summary>
+    private static ImageSource? Decode(byte[] png)
+    {
+        try
+        {
+            using var ms = new MemoryStream(png);
+            var img = new BitmapImage();
+            img.BeginInit();
+            img.CacheOption = BitmapCacheOption.OnLoad;
+            img.StreamSource = ms;
+            img.EndInit();
+            img.Freeze();
+            return img;
         }
         catch
         {

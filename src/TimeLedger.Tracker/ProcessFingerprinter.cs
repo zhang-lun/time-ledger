@@ -71,6 +71,49 @@ public static class ProcessFingerprinter
         return list;
     }
 
+    /// <summary>
+    /// 枚举需要计时的进程:所有「带主窗口」的(含最小化),外加命中 <paramref name="alwaysPathsLower"/>
+    /// 的「无窗口」进程(关注/ALWAYS 应用)。这样纯后台、从不弹窗的关注程序也能被统计。
+    /// 为避免对每个无窗口进程都取完整路径,先用进程名(小写、无扩展)做廉价预筛。
+    /// </summary>
+    public static IReadOnlyList<ForegroundInfo> EnumerateTracked(IReadOnlySet<string> alwaysPathsLower)
+    {
+        HashSet<string>? alwaysNames = null;
+        if (alwaysPathsLower.Count > 0)
+        {
+            alwaysNames = new HashSet<string>();
+            foreach (var p in alwaysPathsLower)
+                alwaysNames.Add(System.IO.Path.GetFileNameWithoutExtension(p));
+        }
+
+        var list = new List<ForegroundInfo>();
+        foreach (var proc in Process.GetProcesses())
+        {
+            try
+            {
+                if (proc.MainWindowHandle == IntPtr.Zero)
+                {
+                    // 无窗口进程:仅当命中关注(名字预筛 → 完整路径确认)才纳入。
+                    if (alwaysNames is null) continue;
+                    if (!alwaysNames.Contains(proc.ProcessName.ToLowerInvariant())) continue;
+                    var path = NativeMethods.GetProcessPath(proc.Id);
+                    if (path is null || !alwaysPathsLower.Contains(path.ToLowerInvariant())) continue;
+                }
+                var info = Build(proc, null);
+                if (info is not null) list.Add(info);
+            }
+            catch
+            {
+                // 进程已退出或访问受限,忽略。
+            }
+            finally
+            {
+                proc.Dispose();
+            }
+        }
+        return list;
+    }
+
     private static ForegroundInfo? Build(Process proc, string? windowTitle)
     {
         string exeName;

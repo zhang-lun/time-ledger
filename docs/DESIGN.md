@@ -517,11 +517,79 @@ Close(seg):若仍是单分钟 → 丢弃;否则最终 UPSERT
 - **按日期时间轴**:取与当天 `[0:00,24:00)` 重叠的段,按 `start_ts` 排序画色带;多设备按 `device_id` 分泳道。
 - **关注/实时累计**:经 `usage_stat` 视图照旧求和,显示侧再叠加内存秒级值。
 
-### 12.6 导入 / 导出 / 合并
+### 12.6 导入 / 导出
 
-- **导出**:`usage_segment` + 引用到的 app/executable 字典 + `meta`(schema 版本、device_id、导出时间)。
-- **合并(幂等)**:executable 按 `fingerprint` 对齐,app 按 `uuid` 对齐,segment 按 `uuid` 去重并集插入。
-  段不可变 + 全局 uuid → 并集天然幂等,导两次无变化;不同设备同一时刻的段都保留、时间轴分泳道。
+把一台机器的数据导出成文件,在另一台上导入。**导入 = 纯追加数据,不做任何智能合并。**
+唯一的身份对齐键是 `fingerprint`(即完整 exe 路径):**只有路径完全相同才视为同一个应用**,
+其余一律作为新应用落库。不做公司名/产品名等启发式归并,不引入 app 跨机身份。
+
+#### 12.6.1 对齐规则(只认路径)
+
+| 对象 | 对齐键 | 命中 | 未命中 |
+| --- | --- | --- | --- |
+| executable | `fingerprint`(`p:<exe 路径>`) | 复用本机 executable(连同其 app) | 新建 app + executable(与采集端 auto-create 同款一对一) |
+| segment | 全局 `uuid` | 已存在 → 跳过(幂等) | 插入,挂到上面对齐后的 executable |
+
+- 路径相同 → 同一 executable → 数据并入同一应用。
+- 路径不同(哪怕是同一个游戏装在不同盘)→ **就是两个独立应用**,各自计时,互不影响。这是用户明确要的口径。
+- `app` 表**不需要**加 uuid;导入产生的新应用直接走本机自增 id 新建即可。
+
+#### 12.6.2 导出格式(自描述 JSON)
+
+`refId` 为文件内相对 id,仅用于串联 app↔executable↔segment 的引用,导入端重映射到自己的自增主键。
+
+```jsonc
+{
+  "schema": 1,
+  "exportedAt": 1730000000,
+  "sourceDevice": "<device_id>",
+  "apps":        [ { "refId": 1, "displayName": "…", "trackMode": "ALWAYS", "isHidden": 0, "createdAt": … } ],
+  "executables": [ { "refId": 1, "appRef": 1, "fingerprint": "p:d:\\steam\\foo\\game.exe",
+                     "exeName": "game.exe", "exePath": "…", "fileDescription": "…",
+                     "company": "…", "productName": "…", "firstSeen": …, "lastSeen": … } ],
+  "segments":    [ { "uuid": "…", "exeRef": 1, "runStart": …, "startTs": …, "endTs": …,
+                     "fg": …, "bg": …, "deviceId": "<device_id>", "synthetic": 0 } ]
+}
+```
+
+- 段用全局 `uuid`、executable 用 `fingerprint` 作自然键;app 只是随 executable 带出的分组信息。
+- 可选:仅导某时间区间 / 某些 app。
+
+#### 12.6.3 导入算法(单事务、幂等)
+
+```
+BEGIN TRANSACTION
+for e in file.executables:
+    local = find_executable_by_fingerprint(e.fingerprint)
+    if local:                                   # 路径完全相同 → 同一应用
+        exeMap[e.refId] = local.id
+    else:                                        # 新程序 → 新建 app + executable
+        app = insert_app(display_name = file.app_of(e).displayName, track_mode = …)
+        exeMap[e.refId] = insert_executable(e.fingerprint, …, app_id = app.id)
+
+for s in file.segments:
+    INSERT INTO usage_segment(uuid, executable_id = exeMap[s.exeRef], run_start, start_ts, end_ts,
+                              fg_seconds, bg_seconds, device_id = s.deviceId, synthetic)
+    ON CONFLICT(uuid) DO NOTHING                 -- 段不可变,已存在直接跳过
+COMMIT
+```
+
+- **幂等**:段全局 `uuid` + `DO NOTHING`,同一文件导两次结果不变,不会重复计时。
+- `device_id` 原样保留 → `MergeOverlappingSegments` 按 device 分组,不会把两台机同一墙钟时刻的段错误合并;
+  时间轴按 device_id 分泳道。
+- 全程单事务:失败回滚,不留半份数据。
+
+#### 12.6.4 UI 交互
+
+- **导出**:菜单「导出数据…」→ 存 `.tljson`;可选「全部 / 时间区间」。
+- **导入**:「导入数据…」→ 选文件 → 直接导入(无需人工映射对话框)→ 汇报
+  「新增 X 段,跳过重复 Y 段,新建 Z 应用,并入现有 W 应用」。
+
+#### 12.6.5 需要的 schema 改动
+
+- 把 §12.3 的 `usage_segment` 表 + `usage_stat` 视图正式落到 `Database.cs` 的 `SchemaSql` 与迁移
+  (当前代码仍是旧 `usage_stat` 计数表,与本节段模型不一致——导出/导入依赖段,需先补齐)。
+- `app` 表**无需**改动。
 
 ### 12.7 容量
 

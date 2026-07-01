@@ -1,3 +1,5 @@
+using System.IO;
+using System.Reflection;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -7,19 +9,20 @@ using Drawing2D = System.Drawing.Drawing2D;
 
 namespace TimeLedger.App;
 
-/// <summary>程序自身图标:运行时自动绘制一个时钟徽标(无需外部资源)。</summary>
+// App self icon: prefer embedded app.ico (matches exe icon), fall back to a drawn clock.
 public static class AppIconFactory
 {
-    // 背景渐变色:正式版偏绿,开发版偏蓝,便于同机区分两版。
 #if DEBUG
-    private static readonly Drawing.Color BgFrom = Drawing.Color.FromArgb(0x25, 0x63, 0xEB); // 蓝
+    private static readonly Drawing.Color BgFrom = Drawing.Color.FromArgb(0x25, 0x63, 0xEB);
     private static readonly Drawing.Color BgTo = Drawing.Color.FromArgb(0x1E, 0x40, 0xAF);
 #else
-    private static readonly Drawing.Color BgFrom = Drawing.Color.FromArgb(0x16, 0xA3, 0x4A); // 绿
+    private static readonly Drawing.Color BgFrom = Drawing.Color.FromArgb(0x16, 0xA3, 0x4A);
     private static readonly Drawing.Color BgTo = Drawing.Color.FromArgb(0x15, 0x80, 0x3D);
 #endif
 
-    /// <summary>生成应用图标位图(圆角渐变底 + 白色时钟)。</summary>
+    private static Stream? OpenEmbeddedIcon()
+        => Assembly.GetExecutingAssembly().GetManifestResourceStream("app.ico");
+
     public static Drawing.Bitmap CreateBitmap(int size = 256)
     {
         var bmp = new Drawing.Bitmap(size, size);
@@ -27,7 +30,6 @@ public static class AppIconFactory
         g.SmoothingMode = Drawing2D.SmoothingMode.AntiAlias;
         g.Clear(Drawing.Color.Transparent);
 
-        // 圆角渐变背景
         var rect = new Drawing.RectangleF(0, 0, size, size);
         using (var path = RoundedRect(rect, size * 0.22f))
         using (var brush = new Drawing2D.LinearGradientBrush(
@@ -36,16 +38,14 @@ public static class AppIconFactory
             g.FillPath(brush, path);
         }
 
-        // 时钟表盘
         var cx = size / 2f;
         var cy = size / 2f;
         var r = size * 0.30f;
         using (var pen = new Drawing.Pen(Drawing.Color.White, size * 0.045f))
         {
             g.DrawEllipse(pen, cx - r, cy - r, r * 2, r * 2);
-            // 时针 / 分针
-            g.DrawLine(pen, cx, cy, cx, cy - r * 0.55f);          // 12 点方向
-            g.DrawLine(pen, cx, cy, cx + r * 0.62f, cy + r * 0.18f); // 约 4 点方向
+            g.DrawLine(pen, cx, cy, cx, cy - r * 0.55f);
+            g.DrawLine(pen, cx, cy, cx + r * 0.62f, cy + r * 0.18f);
         }
         using (var dot = new Drawing.SolidBrush(Drawing.Color.White))
         {
@@ -56,9 +56,26 @@ public static class AppIconFactory
         return bmp;
     }
 
-    /// <summary>用于窗口/任务栏的 WPF 图标。</summary>
     public static ImageSource CreateImageSource()
     {
+        try
+        {
+            using var s = OpenEmbeddedIcon();
+            if (s is not null)
+            {
+                var decoder = new IconBitmapDecoder(
+                    s, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+                BitmapFrame best = decoder.Frames[0];
+                foreach (var f in decoder.Frames)
+                {
+                    if (f.PixelWidth > best.PixelWidth) best = f;
+                }
+                best.Freeze();
+                return best;
+            }
+        }
+        catch { }
+
         using var bmp = CreateBitmap(256);
         var src = Imaging.CreateBitmapSourceFromHBitmap(
             bmp.GetHbitmap(),
@@ -69,9 +86,18 @@ public static class AppIconFactory
         return src;
     }
 
-    /// <summary>用于系统托盘的 GDI 图标(调用方负责保持存活)。</summary>
     public static Drawing.Icon CreateTrayIcon()
     {
+        try
+        {
+            using var s = OpenEmbeddedIcon();
+            if (s is not null)
+            {
+                return new Drawing.Icon(s, new Drawing.Size(32, 32));
+            }
+        }
+        catch { }
+
         using var bmp = CreateBitmap(64);
         var hicon = bmp.GetHicon();
         return (Drawing.Icon)Drawing.Icon.FromHandle(hicon).Clone();
