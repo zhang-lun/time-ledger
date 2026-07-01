@@ -27,6 +27,35 @@ dotnet run --project src/TimeLedger.App
 
 数据库首次运行自动创建于 `%LOCALAPPDATA%\TimeLedger\time-ledger.db`。
 
+## 安装为正式版(开机自启 + 桌面快捷方式)
+
+在另一台 Windows 上想直接用,先装 **.NET 8 SDK**(`winget install Microsoft.DotNet.SDK.8`),
+然后克隆仓库并运行一键安装脚本:
+
+```powershell
+git clone http://baihezhe.koreacentral.cloudapp.azure.com/toybox/time-ledger.git
+cd time-ledger
+pwsh -NoProfile -File tools\install.ps1
+```
+
+脚本会自动完成:
+
+1. 发布 Release 单文件、自包含 exe(目标机无需装 .NET 运行时)
+2. 安装到 `%LOCALAPPDATA%\Programs\TimeLedger\TimeLedger.exe`
+3. 写入开机自启(`HKCU\...\Run`,以 `--minimized` 静默启动)
+4. 创建桌面快捷方式「Time Ledger」
+
+可选参数:
+
+```powershell
+pwsh -NoProfile -File tools\install.ps1 -NoAutoStart   # 不设开机自启
+pwsh -NoProfile -File tools\install.ps1 -NoShortcut    # 不建桌面快捷方式
+pwsh -NoProfile -File tools\install.ps1 -InstallDir "D:\Apps\TimeLedger"
+```
+
+> 图标:Release 为橙色秒表,Debug 为青蓝时钟,两版数据库与自启动键名不同,可同机共存。
+> 换机后数据不随代码走,用应用内「导出数据 / 导入数据」迁移(纯追加,按程序完整路径去重)。
+
 ## 项目结构
 
 - `src/TimeLedger.Core` — 模型、SQLite 数据访问、读侧聚合查询(`IUsageQuery`)
