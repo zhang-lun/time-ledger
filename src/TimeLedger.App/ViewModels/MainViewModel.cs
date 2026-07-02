@@ -418,6 +418,35 @@ public sealed partial class MainViewModel : ObservableObject
         RefreshBlacklist();
     }
 
+    // 清除某个关注应用的全部统计数据(二次确认)。清除后该应用退出关注(恢复默认),
+    // 因此暂时不再出现在关注列表中。
+    [RelayCommand]
+    private void ClearStats(object? row)
+    {
+        if (row is not IAppRow a) return;
+
+        var name = row is WhitelistRowVm w ? w.DisplayName : "该应用";
+        var confirm = System.Windows.MessageBox.Show(
+            $"确定要清除「{name}」的全部统计数据吗?\n\n" +
+            "此操作将删除该应用的累计使用记录且不可恢复,清除后它将从关注列表中移除。",
+            "Time Ledger — 清除统计数据",
+            System.Windows.MessageBoxButton.OKCancel,
+            System.Windows.MessageBoxImage.Warning);
+        if (confirm != System.Windows.MessageBoxResult.OK) return;
+
+        // 1) 删除落盘统计;2) 退出关注(恢复默认)使其离开关注列表;
+        // 3) 清空采集端内存本次用量;4) 去掉累计单调下限,避免数值回弹。
+        _repo.ClearAppStats(a.AppId);
+        _repo.SetTrackMode(a.AppId, TrackMode.Default);
+        _live.ApplyTrackMode(a.AppId, TrackMode.Default);
+        _live.ResetRunTotals(a.AppId);
+        _cumulativeFloor.Remove(a.AppId);
+
+        RefreshLive();
+        RefreshWhitelist();
+        RefreshBlacklist();
+    }
+
     [RelayCommand]
     private void Refresh()
     {

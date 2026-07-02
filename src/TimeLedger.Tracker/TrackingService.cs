@@ -645,4 +645,29 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
             _cache.Clear();
         }
     }
+
+    public void ResetRunTotals(long appId)
+    {
+        lock (_lock)
+        {
+            // 收集该应用名下所有 exeId(来自进程解析与指纹缓存),用于清除在途打开段,
+            // 避免清除统计后仍有旧段被落库,导致数据"复活"。
+            var exeIds = new HashSet<long>();
+            foreach (var kv in _procResolved)
+                if (kv.Value.AppId == appId) exeIds.Add(kv.Value.ExeId);
+            foreach (var kv in _cache)
+                if (kv.Value.AppId == appId) exeIds.Add(kv.Value.ExeId);
+
+            foreach (var exeId in exeIds)
+                _openSegments.Remove(exeId);
+
+            // 清掉本次运行内存累计与相关状态;进程若仍在运行,下拍会以零重新计数。
+            _runTotals.Remove(appId);
+            _appMeta.Remove(appId);
+            _foregroundedApps.Remove(appId);
+            foreach (var pid in _procResolved.Where(kv => kv.Value.AppId == appId).Select(kv => kv.Key).ToList())
+                _procResolved.Remove(pid);
+            _cache.Clear();
+        }
+    }
 }
