@@ -50,6 +50,9 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
     // 本次会话曾被切到前台的应用。只有「前台过」或「关注」的应用才进入实时列表。
     private readonly HashSet<long> _foregroundedApps = new();
 
+    // appId -> 该应用当前存活进程中最早的启动时间(UTC 秒),即「本次打开时间」;供关注页「最近使用」展示。
+    private readonly Dictionary<long, long> _appOpened = new();
+
     private DateTime _lastTick;
     private DateTime _lastFlush;
     private DateTime _lastCacheRefresh;
@@ -57,6 +60,16 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
     // 关注(ALWAYS)应用的 exe 路径集(小写),用于统计无窗口的后台关注进程;dirty 时强制刷新。
     private readonly HashSet<string> _alwaysPaths = new();
     private volatile bool _alwaysPathsDirty = true;
+
+    // 工作站锁屏状态:锁屏期间不计时(前台/后台都跳过),避免锁屏后仍累计当前程序时长。
+    private volatile bool _sessionLocked;
+
+    // 回溯修正:自上次"确认活动"(有输入或前台在发声)以来累计的时长,判定离开时回滚。
+    // _tickActive=false 的拍会把累计额外记入下面两个 pending;活动拍则清空 pending(确认为真实用量)。
+    private bool _tickActive;
+    private readonly Dictionary<long, (double Fg, double Bg)> _pendingRun = new();      // appId -> 待回滚的显示累计
+    private readonly Dictionary<long, PendingSeg> _pendingSeg = new();                  // exeId -> 待回滚的段累计
+    private readonly List<long> _segmentsToDelete = new();                              // 回滚后塌缩为单分钟、需删库的段 id
 
     public TrackingService(
         TrackingRepository repo,
@@ -74,6 +87,9 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
     {
         _lastTick = _lastFlush = _lastCacheRefresh = DateTime.UtcNow;
         _deviceId = _repo.GetOrCreateDeviceId();
+
+        // 订阅会话切换事件:锁屏/解锁时更新 _sessionLocked,锁屏期间跳过计时。
+        Microsoft.Win32.SystemEvents.SessionSwitch += OnSessionSwitch;
 
         // 启动清理:合并因采集进程重启而跨 run 产生的重叠/相邻段(见 MergeOverlappingSegments)。
         try { _repo.MergeOverlappingSegments(); }
@@ -101,7 +117,22 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
         }
         finally
         {
+            Microsoft.Win32.SystemEvents.SessionSwitch -= OnSessionSwitch;
             Flush(force: true);
+        }
+    }
+
+    /// <summary>锁屏/解锁事件:锁屏期间置位 _sessionLocked,Tick 据此跳过计时。</summary>
+    private void OnSessionSwitch(object sender, Microsoft.Win32.SessionSwitchEventArgs e)
+    {
+        switch (e.Reason)
+        {
+            case Microsoft.Win32.SessionSwitchReason.SessionLock:
+                _sessionLocked = true;
+                break;
+            case Microsoft.Win32.SessionSwitchReason.SessionUnlock:
+                _sessionLocked = false;
+                break;
         }
     }
 
@@ -116,6 +147,28 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
         // 睡眠/挂起保护:两拍间隔异常变大(如合盖休眠后唤醒)说明中间程序未运行,跳过本拍累计。
         var gap = elapsed > _options.PollInterval.TotalSeconds * 2;
 
+        // 锁屏保护:锁屏期间用户未真正使用任何程序,跳过本拍累计(前台/后台均不计)。
+        var skip = gap || _sessionLocked;
+
+        // 活动/离开判定:
+        //  - inputRecent:上一拍内有过键鼠输入(GetIdleTime 会在输入时清零)。
+        //  - audioPlaying:前台程序正在发声(看视频/听歌),按"在场"处理。
+        //  - active:本拍视为真实使用,累计确认落定(清空 pending)。
+        //  - away:无输入且无声音且空闲达阈值 → 人离开;回滚自上次活动以来的累计([最后活动, 现在])。
+        var inputWindow = TimeSpan.FromSeconds(Math.Max(2, _options.PollInterval.TotalSeconds * 2));
+        var idle = IdleDetector.GetIdleTime();
+        var inputRecent = idle < inputWindow;
+        var audioPlaying = !inputRecent && AudioMonitor.IsForegroundAudioPlaying();
+        var active = inputRecent || audioPlaying;
+        _tickActive = active;
+
+        var away = !skip && idle >= _options.AwayThreshold && !audioPlaying;
+        if (away)
+        {
+            skip = true;
+            RollbackPending();   // 回溯删除 [最后活动, 现在] 的计时
+        }
+
         if (now - _lastCacheRefresh >= _options.CacheRefreshInterval)
         {
             lock (_lock) _cache.Clear();
@@ -129,8 +182,11 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
             _alwaysPathsDirty = false;
         }
 
-        if (!gap)
+        if (!skip)
         {
+            // 活动拍:此前空闲期记入 pending 的累计视为真实用量,提交并清空,不再回滚。
+            if (_tickActive) ClearPending();
+
             // 前台应用。
             long fgAppId = 0;
             int fgPid = 0;
@@ -181,6 +237,17 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
             // 落盘走「打开中的段」(按 exeId),不受此影响,数据不丢。
             var aliveAppIds = new HashSet<long>();
             foreach (var res in _procResolved.Values) aliveAppIds.Add(res.AppId);
+
+            // 每个应用的「本次打开时间」= 其当前存活进程中最早的启动时间(多进程应用取主进程)。
+            var openedByApp = new Dictionary<long, long>();
+            foreach (var res in _procResolved.Values)
+            {
+                if (res.StartTicks <= 0) continue;
+                var sec = new DateTimeOffset(new DateTime(res.StartTicks, DateTimeKind.Utc)).ToUnixTimeSeconds();
+                if (!openedByApp.TryGetValue(res.AppId, out var cur) || sec < cur)
+                    openedByApp[res.AppId] = sec;
+            }
+
             var removedAny = false;
             lock (_lock)
             {
@@ -192,6 +259,10 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
                     _foregroundedApps.Remove(appId);   // 下次再启动时重新按"前台过"判定
                     removedAny = true;
                 }
+
+                // 刷新各应用「本次打开时间」(以当前存活进程为准;退出的应用一并清掉)。
+                _appOpened.Clear();
+                foreach (var kv in openedByApp) _appOpened[kv.Key] = kv.Value;
 
                 // 段断开:打开中的段若已空闲≥1分钟(含进程退出),关闭它(单分钟段丢弃,见 §12.2)。
                 SweepIdleSegments();
@@ -269,6 +340,13 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
             var cur = _runTotals.TryGetValue(r.AppId, out var v) ? v : (Fg: 0d, Bg: 0d);
             _runTotals[r.AppId] = (cur.Fg + fg, cur.Bg + bg);
 
+            // 非活动拍(空闲但未到阈值):把本拍累计记入 pending,判定离开时回滚删除。
+            if (!_tickActive)
+            {
+                var p = _pendingRun.TryGetValue(r.AppId, out var pv) ? pv : (Fg: 0d, Bg: 0d);
+                _pendingRun[r.AppId] = (p.Fg + fg, p.Bg + bg);
+            }
+
             if (mode == TrackMode.Always)
             {
                 // 关注应用:把本拍秒数累进「打开中的段」(按分钟分段,见 §12)。
@@ -296,6 +374,18 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
             EnqueueClose(seg);
             seg = NewSegment(exeId, curMin);
             _openSegments[exeId] = seg;
+        }
+
+        // 非活动拍:记录本拍累进(以及本段进入空闲前的最后活跃分钟),供离开时回滚。
+        if (!_tickActive)
+        {
+            if (!_pendingSeg.TryGetValue(exeId, out var ps))
+            {
+                ps = new PendingSeg { LastActiveMinuteBefore = seg.LastActiveMinute };
+                _pendingSeg[exeId] = ps;
+            }
+            ps.Fg += fg;
+            ps.Bg += bg;
         }
 
         seg.LastActiveMinute = curMin;
@@ -345,6 +435,7 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
     {
         _lastFlush = DateTime.UtcNow;
         var batch = new List<OpenSegment>();
+        List<long> deletes;
 
         lock (_lock)
         {
@@ -356,6 +447,16 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
             foreach (var seg in _openSegments.Values)
                 if (SpansMultipleMinutes(seg)) batch.Add(seg);
             if (force) _openSegments.Clear();
+
+            // 回溯修正后塌缩为单分钟、需从库中删除的段。
+            deletes = new List<long>(_segmentsToDelete);
+            _segmentsToDelete.Clear();
+        }
+
+        foreach (var id in deletes)
+        {
+            try { _repo.DeleteSegment(id); }
+            catch (Exception ex) { _logger.LogError(ex, "删除回滚段失败"); }
         }
 
         foreach (var seg in batch)
@@ -375,6 +476,67 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
         }
     }
 
+    /// <summary>活动确认:此前空闲期记入 pending 的累计视为真实用量,清空不再回滚。需在锁外调用。</summary>
+    private void ClearPending()
+    {
+        lock (_lock)
+        {
+            _pendingRun.Clear();
+            _pendingSeg.Clear();
+        }
+    }
+
+    /// <summary>
+    /// 回溯修正:判定"人离开"时,把自上次活动以来累计的时长([最后活动, 现在])从显示与段中扣除。
+    /// 段回滚后若不再跨分钟则丢弃(已入库的删库);仍跨分钟则由下次 Flush 回写修正后的 end_ts/秒数。
+    /// </summary>
+    private void RollbackPending()
+    {
+        var changed = false;
+        lock (_lock)
+        {
+            if (_pendingRun.Count == 0 && _pendingSeg.Count == 0) return;
+            changed = true;
+
+            // 1) 显示累计:扣除 pending,清零的应用从实时列表移除。
+            foreach (var (appId, p) in _pendingRun)
+            {
+                if (!_runTotals.TryGetValue(appId, out var cur)) continue;
+                var fg = Math.Max(0, cur.Fg - p.Fg);
+                var bg = Math.Max(0, cur.Bg - p.Bg);
+                if (fg < 0.5 && bg < 0.5)
+                {
+                    _runTotals.Remove(appId);
+                    _appMeta.Remove(appId);
+                }
+                else
+                {
+                    _runTotals[appId] = (fg, bg);
+                }
+            }
+            _pendingRun.Clear();
+
+            // 2) 使用段:扣除 pending 秒数,并把最后活跃分钟回退到进入空闲前。
+            foreach (var (exeId, ps) in _pendingSeg)
+            {
+                if (!_openSegments.TryGetValue(exeId, out var seg)) continue;
+                seg.Fg = Math.Max(0, seg.Fg - ps.Fg);
+                seg.Bg = Math.Max(0, seg.Bg - ps.Bg);
+                seg.LastActiveMinute = ps.LastActiveMinuteBefore;
+                if (!SpansMultipleMinutes(seg))
+                {
+                    // 回退后塌缩为单分钟段:丢弃(§12.2);已入库的排队删除。
+                    if (seg.DbId != 0) _segmentsToDelete.Add(seg.DbId);
+                    _openSegments.Remove(exeId);
+                }
+            }
+            _pendingSeg.Clear();
+        }
+
+        // 落盘修正(回写仍打开的多分钟段的新 end_ts/秒数,并处理排队删除)。
+        if (changed) Flush(force: false);
+    }
+
     /// <summary>打开中的使用段(内存态);跨了分钟才落库,见 docs/DESIGN.md §12。</summary>
     private sealed class OpenSegment
     {
@@ -388,6 +550,13 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
         public long DbId;               // 0 = 尚未入库
     }
 
+    /// <summary>某可执行文件自上次活动以来的段内累计(回溯修正用)。</summary>
+    private sealed class PendingSeg
+    {
+        public double Fg, Bg;                 // 空闲期累进的前台/后台秒(回滚时从段中扣除)
+        public long LastActiveMinuteBefore;   // 进入空闲前该段的最后活跃分钟(回滚时恢复)
+    }
+
     public IReadOnlyList<LiveUsage> GetSnapshot()
     {
         lock (_lock)
@@ -396,9 +565,10 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
             foreach (var kv in _runTotals)
             {
                 var meta = _appMeta.TryGetValue(kv.Key, out var m) ? m : (Name: "?", Mode: TrackMode.Default, Path: (string?)null);
+                var opened = _appOpened.TryGetValue(kv.Key, out var ot) ? ot : 0;
                 list.Add(new LiveUsage(
                     kv.Key, meta.Name, meta.Mode,
-                    (long)Math.Round(kv.Value.Fg), (long)Math.Round(kv.Value.Bg), meta.Path));
+                    (long)Math.Round(kv.Value.Fg), (long)Math.Round(kv.Value.Bg), meta.Path, opened));
             }
             return list;
         }
@@ -462,6 +632,17 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
             {
                 _appMeta[appId] = (m.Name, mode, m.Path);
             }
+        }
+    }
+
+    public void ApplyDisplayName(long appId, string name)
+    {
+        lock (_lock)
+        {
+            if (_appMeta.TryGetValue(appId, out var m))
+                _appMeta[appId] = (name, m.Mode, m.Path);
+            // 指纹解析缓存里的名字也会过期,清空让后续采样按新名重新解析。
+            _cache.Clear();
         }
     }
 }

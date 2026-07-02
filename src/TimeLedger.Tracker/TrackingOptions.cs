@@ -12,6 +12,9 @@ public sealed class TrackingOptions
     /// <summary>指纹解析缓存刷新间隔,使白名单/模式变更生效。</summary>
     public TimeSpan CacheRefreshInterval { get; set; } = TimeSpan.FromSeconds(30);
 
+    /// <summary>无键鼠输入超过此时长即判定为"人离开",暂停计时;前台程序正在发声时豁免(视为在看/听)。</summary>
+    public TimeSpan AwayThreshold { get; set; } = TimeSpan.FromMinutes(15);
+
     /// <summary>内置系统忽略表(按进程名,大小写不敏感)。命中则不建应用、不计时。</summary>
     public HashSet<string> IgnoredProcessNames { get; } = new(StringComparer.OrdinalIgnoreCase)
     {

@@ -288,6 +288,17 @@ public sealed class TrackingRepository
         return dbId;
     }
 
+    /// <summary>按主键删除一个使用段(回溯修正时用于移除已回滚到单分钟的段)。</summary>
+    public void DeleteSegment(long dbId)
+    {
+        if (dbId == 0) return;
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "DELETE FROM usage_segment WHERE id = $id;";
+        cmd.Parameters.AddWithValue("$id", dbId);
+        cmd.ExecuteNonQuery();
+    }
+
     /// <summary>
     /// 合并重叠/相邻的使用段(同一可执行文件、同一设备)。
     /// 触发场景:采集进程重启(reboot/更新/调试)会让同一程序在相邻时间各产生一段,

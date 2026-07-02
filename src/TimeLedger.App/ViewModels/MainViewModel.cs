@@ -139,6 +139,7 @@ public sealed partial class MainViewModel : ObservableObject
     private readonly TrackingRepository _repo;
     private readonly AppLauncher _launcher;
     private readonly RunContext _runContext;
+    private readonly TrackingOptions _options;
     private readonly System.Windows.Threading.DispatcherTimer _timer;
 
     // 时间轴轨道当前像素宽(由视图在尺寸变化时写入),段落/刻度按 比例×此宽 定位。
@@ -148,18 +149,21 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty]
     private int _selectedTab;
 
-    public MainViewModel(ILiveUsageProvider live, TrackingRepository repo, AppLauncher launcher, RunContext runContext, Database db)
+    public MainViewModel(ILiveUsageProvider live, TrackingRepository repo, AppLauncher launcher, RunContext runContext, Database db, TrackingOptions options)
     {
         _live = live;
         _repo = repo;
         _launcher = launcher;
         _runContext = runContext;
+        _options = options;
         DbPath = db.DbPath;
         SelectedTab = 1;   // 默认打开「关注」页
 
         // 配置项:开机自启(读注册表)、关闭按钮行为(读设置,默认最小化到托盘)。
         _autoStart = AutoStartManager.IsEnabled();
         _closeToTray = (_repo.GetSetting("close_to_tray") ?? "1") != "0";
+        // “离开”阈值(分钟):与采集服务共享同一 TrackingOptions,修改后即时生效。
+        _awayThresholdMinutes = (int)Math.Round(_options.AwayThreshold.TotalMinutes);
 
         _timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _timer.Tick += (_, _) => OnTick();
@@ -198,6 +202,9 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty] private bool _autoStart;
     [ObservableProperty] private bool _closeToTray;
 
+    // 配置:无操作多少分钟判定为“离开”并暂停计时。
+    [ObservableProperty] private int _awayThresholdMinutes;
+
     partial void OnAutoStartChanged(bool value)
     {
         try { AutoStartManager.SetEnabled(value); }
@@ -206,6 +213,13 @@ public sealed partial class MainViewModel : ObservableObject
 
     partial void OnCloseToTrayChanged(bool value)
         => _repo.SetSetting("close_to_tray", value ? "1" : "0");
+
+    partial void OnAwayThresholdMinutesChanged(int value)
+    {
+        if (value < 1) return;   // 忽略非法值(不足 1 分钟)
+        _options.AwayThreshold = TimeSpan.FromMinutes(value);   // 共享实例,采集线程下一拍即用新值
+        _repo.SetSetting("away_threshold_minutes", value.ToString());
+    }
 
     private int _tick;
 
@@ -313,11 +327,12 @@ public sealed partial class MainViewModel : ObservableObject
         foreach (var a in _repo.GetWhitelistRows(_runContext.RunStartTs))
         {
             seen.Add(a.AppId);
-            long liveFg = 0, liveTotal = 0;
+            long liveFg = 0, liveTotal = 0, openedTs = 0;
             if (live.TryGetValue(a.AppId, out var lu))
             {
                 liveFg = lu.ForegroundSeconds;
                 liveTotal = lu.ForegroundSeconds + lu.BackgroundSeconds;
+                openedTs = lu.OpenedTs;
             }
             // 本次运行量取"内存实时"与"已落库本次"的较大者:运行中内存领先(平滑跳秒),
             // 程序退出内存清零后由已落库值兜底,避免总量回退。
@@ -326,7 +341,11 @@ public sealed partial class MainViewModel : ObservableObject
             // 累计走统一口径:max(数据库总量, 历史排除本次 + 内存本次, 历史下限),保证只增不减且与实时页一致。
             var dbTotalAll = a.TotalExclRun + a.TotalCurRun;
             var total = ResolveCumulative(a.AppId, dbTotalAll, a.TotalExclRun, liveTotal);
-            var lastUsedTs = liveTotal > 0 ? now : a.LastUsed;
+            // 「最近使用」= 运行中显示「本次打开时间」(进程启动时刻,稳定不跳动);
+            // 未运行则用库中最后使用时间。打开时间读不到时回退到库值/当前时刻。
+            var lastUsedTs = liveTotal > 0
+                ? (openedTs > 0 ? openedTs : (a.LastUsed > 0 ? a.LastUsed : now))
+                : a.LastUsed;
 
             if (byId.TryGetValue(a.AppId, out var item))
             {
@@ -553,6 +572,7 @@ public sealed partial class MainViewModel : ObservableObject
 
         row.DisplayName = name;
         _repo.RenameApp(row.AppId, name);
+        _live.ApplyDisplayName(row.AppId, name);   // 同步采集端内存名,否则实时页会被旧快照名覆盖
         RefreshWhitelist();
         RefreshLive(); // 同步实时页/关注页的显示名
     }

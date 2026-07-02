@@ -59,7 +59,15 @@ public partial class App : System.Windows.Application
                 services.AddSingleton<RunContext>();
 
                 // Tracker:采集服务 + 启动器
-                services.AddSingleton<TrackingOptions>();
+                services.AddSingleton<TrackingOptions>(sp =>
+                {
+                    var opt = new TrackingOptions();
+                    // 从设置读取“离开”阈值(分钟);缺失/非法则用默认值。
+                    var repo = sp.GetRequiredService<TrackingRepository>();
+                    if (int.TryParse(repo.GetSetting("away_threshold_minutes"), out var m) && m > 0)
+                        opt.AwayThreshold = TimeSpan.FromMinutes(m);
+                    return opt;
+                });
                 services.AddSingleton<AppLauncher>();
                 // 采集服务既作为后台托管服务,又作为实时用量提供者(同一实例)
                 services.AddSingleton<TrackingService>();

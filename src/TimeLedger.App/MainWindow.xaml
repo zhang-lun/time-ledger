@@ -237,6 +237,56 @@
                 </Setter.Value>
             </Setter>
         </Style>
+
+        <!-- 主要按钮:填充蓝 -->
+        <Style x:Key="PrimaryButton" TargetType="Button">
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Foreground" Value="White" />
+            <Setter Property="FontSize" Value="13" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd" Background="#2563EB" CornerRadius="8" Padding="18,9">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#1D4ED8" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#1E40AF" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 次要按钮:白底描边 -->
+        <Style x:Key="SecondaryButton" TargetType="Button">
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Foreground" Value="#374151" />
+            <Setter Property="FontSize" Value="13" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd" Background="White" BorderBrush="#D1D5DB" BorderThickness="1"
+                                CornerRadius="8" Padding="18,9">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#F3F4F6" />
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="#9CA3AF" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#E5E7EB" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
     </Window.Resources>
 
     <Grid>
@@ -633,6 +683,7 @@
             <!-- 4 配置 -->
             <TabItem>
                 <Border Style="{StaticResource Card}">
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                     <StackPanel>
                         <TextBlock Text="配置" Style="{StaticResource PageTitle}" />
 
@@ -643,6 +694,17 @@
                                   IsChecked="{Binding CloseToTray}"
                                   Foreground="#374151" Margin="0,0,0,4" Cursor="Hand" />
 
+                        <TextBlock Text="离开检测" FontWeight="SemiBold" Foreground="#374151" Margin="0,18,0,8" />
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="无键鼠操作超过" VerticalAlignment="Center" Foreground="#374151" />
+                            <TextBox Width="52" Margin="6,0,6,0" Padding="6,4"
+                                     Text="{Binding AwayThresholdMinutes}"
+                                     VerticalContentAlignment="Center" HorizontalContentAlignment="Center" />
+                            <TextBlock Text="分钟即判定为离开并暂停计时" VerticalAlignment="Center" Foreground="#374151" />
+                        </StackPanel>
+                        <TextBlock Text="例外:当前前台程序正在播放声音时(如看视频)仍继续计时。"
+                                   TextWrapping="Wrap" Foreground="#6B7280" Margin="0,6,0,0" />
+
                         <TextBlock Text="统计规则" FontWeight="SemiBold" Foreground="#374151" Margin="0,18,0,4" />
                         <TextBlock Text="{Binding RuleInfo}" TextWrapping="Wrap" Foreground="#6B7280" />
                         <TextBlock Text="采样与刷新" FontWeight="SemiBold" Foreground="#374151" Margin="0,18,0,4" />
@@ -650,16 +712,21 @@
                         <TextBlock Text="数据库位置" FontWeight="SemiBold" Foreground="#374151" Margin="0,18,0,4" />
                         <TextBlock Text="{Binding DbPath}" TextWrapping="Wrap" Foreground="#6B7280" />
 
-                        <TextBlock Text="数据导入 / 导出" FontWeight="SemiBold" Foreground="#374151" Margin="0,18,0,4" />
-                        <TextBlock Text="导出全部使用记录为文件,可在另一台电脑上导入合并。导入为纯追加,按可执行文件完整路径对齐(路径相同才算同一应用),重复记录自动去重。"
-                                   TextWrapping="Wrap" Foreground="#6B7280" Margin="0,0,0,8" />
-                        <StackPanel Orientation="Horizontal">
-                            <Button Content="导出数据…" Command="{Binding ExportDataCommand}"
-                                    Padding="16,8" Margin="0,0,10,0" Cursor="Hand" />
-                            <Button Content="导入数据…" Command="{Binding ImportDataCommand}"
-                                    Padding="16,8" Cursor="Hand" />
-                        </StackPanel>
+                        <TextBlock Text="数据导入 / 导出" FontWeight="SemiBold" Foreground="#374151" Margin="0,18,0,8" />
+                        <Border Background="#F9FAFB" BorderBrush="#E5E7EB" BorderThickness="1" CornerRadius="10" Padding="16">
+                            <StackPanel>
+                                <TextBlock Text="导出全部使用记录为文件,可在另一台电脑上导入合并。导入为纯追加,按可执行文件完整路径对齐(路径相同才算同一应用),重复记录自动去重。"
+                                           TextWrapping="Wrap" Foreground="#6B7280" Margin="0,0,0,14" />
+                                <StackPanel Orientation="Horizontal">
+                                    <Button Content="导出数据…" Command="{Binding ExportDataCommand}"
+                                            Style="{StaticResource PrimaryButton}" Margin="0,0,10,0" />
+                                    <Button Content="导入数据…" Command="{Binding ImportDataCommand}"
+                                            Style="{StaticResource SecondaryButton}" />
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
                     </StackPanel>
+                    </ScrollViewer>
                 </Border>
             </TabItem>
         </TabControl>

@@ -9,7 +9,8 @@ public sealed record LiveUsage(
     TrackMode Mode,
     long ForegroundSeconds,
     long BackgroundSeconds,
-    string? ExePath);
+    string? ExePath,
+    long OpenedTs);
 
 /// <summary>向展示端提供采集端内存中的本次实时用量快照。</summary>
 public interface ILiveUsageProvider
@@ -25,4 +26,7 @@ public interface ILiveUsageProvider
     /// 采样时优先采用该覆盖,避免改前的在途采样把刚忽略的应用又加回来(消除竞态)。
     /// </summary>
     void ApplyTrackMode(long appId, TrackMode mode);
+
+    /// <summary>立即更新采集端内存中某应用的显示名(重命名后即时反映到实时页,避免被旧快照名覆盖)。</summary>
+    void ApplyDisplayName(long appId, string name);
 }
