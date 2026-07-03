@@ -1,12 +1,10 @@
 namespace TimeLedger.Tracker;
 
-using System.Text.RegularExpressions;
-
 /// <summary>
 /// 可执行文件归一化指纹的唯一来源,采集端(<see cref="ProcessFingerprinter"/>)与
 /// 启动器(<see cref="AppLauncher"/>)共用,避免两处规则漂移导致同一程序被识别为两个。
 /// </summary>
-public static partial class AppFingerprint
+public static class AppFingerprint
 {
     /// <summary>
     /// 计算指纹。识别键的稳定性 vs 唯一性权衡:
@@ -32,13 +30,8 @@ public static partial class AppFingerprint
 
     /// <summary>
     /// 归一化打包应用(MSIX)的安装路径:把 <c>\WindowsApps\Name_Version_Arch__Publisher\</c>
-    /// 目录名里的版本号/架构去掉,化简为包族名 <c>Name__Publisher</c>,使指纹在应用更新后保持稳定。
-    /// 非打包路径原样返回。
+    /// 目录名里的版本号/架构去掉,化简为包族名 <c>Name__Publisher</c>。与导入端共用 Core 的同一规则。
     /// </summary>
     public static string? NormalizePackagedPath(string? exePath)
-        => string.IsNullOrWhiteSpace(exePath) ? exePath : PackagedFolder().Replace(exePath, "$1$2");
-
-    // 匹配紧跟 \WindowsApps\ 之后、含版本号的包目录名:捕获 名字 与 __发布者,丢弃中间的版本+架构。
-    [GeneratedRegex(@"(?<=\\WindowsApps\\)([^\\]+?)_\d[^\\]*?(__[^\\]+)(?=\\)", RegexOptions.IgnoreCase)]
-    private static partial Regex PackagedFolder();
+        => TimeLedger.Core.PackagedAppPath.Normalize(exePath);
 }

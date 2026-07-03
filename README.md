@@ -14,7 +14,7 @@
 
 ```bash
 # 克隆项目
-git clone http://baihezhe.koreacentral.cloudapp.azure.com/toybox/time-ledger.git
+git clone https://github.com/zhang-lun/time-ledger.git
 ```
 
 ```powershell
@@ -33,7 +33,7 @@ dotnet run --project src/TimeLedger.App
 然后克隆仓库并运行一键安装脚本:
 
 ```powershell
-git clone http://baihezhe.koreacentral.cloudapp.azure.com/toybox/time-ledger.git
+git clone https://github.com/zhang-lun/time-ledger.git
 cd time-ledger
 pwsh -NoProfile -File tools\install.ps1
 ```

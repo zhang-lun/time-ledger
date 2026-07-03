@@ -149,6 +149,30 @@ public sealed class TrackingRepository
         return list;
     }
 
+    /// <summary>
+    /// 关注应用在 [fromTs, toTs) 窗口内的前台秒数(按 app 汇总)。
+    /// 段不跨本地零点,按 start_ts 落入窗口即归该日;fg_seconds 为该段全部前台秒。用于「今日前台」列。
+    /// </summary>
+    public IReadOnlyDictionary<long, long> GetForegroundByAppInRange(long fromTs, long toTs)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT e.app_id, COALESCE(SUM(s.fg_seconds), 0)
+            FROM   usage_segment s
+            JOIN   executable e ON e.id = s.executable_id
+            JOIN   app a        ON a.id = e.app_id
+            WHERE  a.track_mode = 'ALWAYS' AND s.start_ts >= $from AND s.start_ts < $to
+            GROUP  BY e.app_id;
+            """;
+        cmd.Parameters.AddWithValue("$from", fromTs);
+        cmd.Parameters.AddWithValue("$to", toTs);
+        var map = new Dictionary<long, long>();
+        using var r = cmd.ExecuteReader();
+        while (r.Read()) map[r.GetInt64(0)] = r.GetInt64(1);
+        return map;
+    }
+
     /// <summary>读取某个应用的详情(聚合 app + 代表性 executable + 用量),供详情面板展示。</summary>
     public AppDetails? GetAppDetails(long appId)
     {
@@ -317,7 +341,7 @@ public sealed class TrackingRepository
             sel.CommandText = """
                 SELECT id, executable_id, device_id, start_ts, end_ts, fg_seconds, bg_seconds
                 FROM   usage_segment
-                ORDER  BY executable_id, device_id, start_ts, id;
+                ORDER  BY executable_id, device_id, (fg_seconds > 0) DESC, start_ts, id;
                 """;
             using var reader = sel.ExecuteReader();
             while (reader.Read())
@@ -337,6 +361,7 @@ public sealed class TrackingRepository
             while (j < rows.Count
                    && rows[j].ExeId == head.ExeId
                    && rows[j].Dev == head.Dev
+                   && (rows[j].Fg > 0) == (head.Fg > 0)   // 同类(前台/后台)才合并,避免把纯前台段并进后台段
                    && rows[j].Start <= end)          // 无完整空闲分钟 → 同段
             {
                 end = Math.Max(end, rows[j].End);
@@ -782,11 +807,13 @@ public sealed class TrackingRepository
 
         foreach (var e in bundle.Executables)
         {
+            // 归一化传入指纹(去掉 MSIX 路径版本号),使旧包/跨版本的 Store 应用能与本机对齐,不再产生重复条目。
+            var fp = PackagedAppPath.Normalize(e.Fingerprint) ?? e.Fingerprint;
             using (var find = conn.CreateCommand())
             {
                 find.Transaction = tx;
                 find.CommandText = "SELECT id FROM executable WHERE fingerprint = $fp LIMIT 1;";
-                find.Parameters.AddWithValue("$fp", e.Fingerprint);
+                find.Parameters.AddWithValue("$fp", fp);
                 var res = find.ExecuteScalar();
                 if (res is not null and not DBNull)
                 {
@@ -807,7 +834,7 @@ public sealed class TrackingRepository
                     SELECT last_insert_rowid();
                     """;
                 ins.Parameters.AddWithValue("$app", localAppId);
-                ins.Parameters.AddWithValue("$fp", e.Fingerprint);
+                ins.Parameters.AddWithValue("$fp", fp);
                 ins.Parameters.AddWithValue("$name", e.ExeName);
                 ins.Parameters.AddWithValue("$path", (object?)e.ExePath ?? DBNull.Value);
                 ins.Parameters.AddWithValue("$desc", (object?)e.FileDescription ?? DBNull.Value);
