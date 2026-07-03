@@ -27,8 +27,9 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
     // appId -> (显示名, 跟踪策略, 可执行文件路径)。
     private readonly Dictionary<long, (string Name, TrackMode Mode, string? Path)> _appMeta = new();
 
-    // 「打开中的使用段」:executableId -> 段(见 docs/DESIGN.md §12)。只对关注(ALWAYS)应用产段。
-    private readonly Dictionary<long, OpenSegment> _openSegments = new();
+    // 「打开中的使用段」:(executableId, 是否前台) -> 段(见 docs/DESIGN.md §12)。只对关注(ALWAYS)应用产段。
+    // 前台拍与后台拍分别累进各自的纯段,使详情页能精确渲染「前台时间」。
+    private readonly Dictionary<(long ExeId, bool Fg), OpenSegment> _openSegments = new();
 
     // 已断开、等待落库/终结的段(在锁内入队,Flush 在锁外写库)。
     private readonly List<OpenSegment> _segmentsToFinalize = new();
@@ -68,7 +69,7 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
     // _tickActive=false 的拍会把累计额外记入下面两个 pending;活动拍则清空 pending(确认为真实用量)。
     private bool _tickActive;
     private readonly Dictionary<long, (double Fg, double Bg)> _pendingRun = new();      // appId -> 待回滚的显示累计
-    private readonly Dictionary<long, PendingSeg> _pendingSeg = new();                  // exeId -> 待回滚的段累计
+    private readonly List<OpenSegment> _idleSegs = new();                              // 本次空闲期累进过的段(含跨零点已关闭的前一日段),离开时逐段回滚
     private readonly List<long> _segmentsToDelete = new();                              // 回滚后塌缩为单分钟、需删库的段 id
 
     public TrackingService(
@@ -362,30 +363,36 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
     /// </summary>
     private void AccrueSegment(long exeId, double fg, double bg)
     {
+        // 前台拍(fg>0)与后台拍(bg>0)分别累进各自的纯段(前台段只含前台秒,后台段只含后台秒)。
+        var isFg = fg > 0;
+        var key = (exeId, isFg);
         var curMin = (_tickNowSec / 60) * 60;
-        if (!_openSegments.TryGetValue(exeId, out var seg))
+        if (!_openSegments.TryGetValue(key, out var seg))
         {
             seg = NewSegment(exeId, curMin);
-            _openSegments[exeId] = seg;
+            _openSegments[key] = seg;
         }
         else if (curMin - seg.LastActiveMinute > 60 || LocalDateOf(curMin) != seg.StartLocalDate)
         {
-            // 空闲≥1分钟(返回时)或跨本地零点 → 断旧段、开新段。
+            // 空闲≥1分钟(该状态未再出现)或跨本地零点 → 断旧段、开新段。
             EnqueueClose(seg);
             seg = NewSegment(exeId, curMin);
-            _openSegments[exeId] = seg;
+            _openSegments[key] = seg;
         }
 
-        // 非活动拍:记录本拍累进(以及本段进入空闲前的最后活跃分钟),供离开时回滚。
+        // 非活动拍:把本拍累进记到「该段」上(跨零点断段后新段也各自记),供离开时逐段回滚。
         if (!_tickActive)
         {
-            if (!_pendingSeg.TryGetValue(exeId, out var ps))
+            if (!seg.InIdle)
             {
-                ps = new PendingSeg { LastActiveMinuteBefore = seg.LastActiveMinute };
-                _pendingSeg[exeId] = ps;
+                seg.InIdle = true;
+                seg.PreIdleMinute = seg.LastActiveMinute;
+                seg.IdleFg = 0;
+                seg.IdleBg = 0;
+                _idleSegs.Add(seg);
             }
-            ps.Fg += fg;
-            ps.Bg += bg;
+            seg.IdleFg += fg;
+            seg.IdleBg += bg;
         }
 
         seg.LastActiveMinute = curMin;
@@ -397,13 +404,13 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
     private void SweepIdleSegments()
     {
         var curMin = (_tickNowSec / 60) * 60;
-        foreach (var exeId in _openSegments.Keys.ToList())
+        foreach (var key in _openSegments.Keys.ToList())
         {
-            var seg = _openSegments[exeId];
+            var seg = _openSegments[key];
             if (curMin - seg.LastActiveMinute > 60)
             {
                 EnqueueClose(seg);
-                _openSegments.Remove(exeId);
+                _openSegments.Remove(key);
             }
         }
     }
@@ -482,7 +489,8 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
         lock (_lock)
         {
             _pendingRun.Clear();
-            _pendingSeg.Clear();
+            foreach (var seg in _idleSegs) { seg.InIdle = false; seg.IdleFg = 0; seg.IdleBg = 0; }
+            _idleSegs.Clear();
         }
     }
 
@@ -495,7 +503,7 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
         var changed = false;
         lock (_lock)
         {
-            if (_pendingRun.Count == 0 && _pendingSeg.Count == 0) return;
+            if (_pendingRun.Count == 0 && _idleSegs.Count == 0) return;
             changed = true;
 
             // 1) 显示累计:扣除 pending,清零的应用从实时列表移除。
@@ -516,21 +524,38 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
             }
             _pendingRun.Clear();
 
-            // 2) 使用段:扣除 pending 秒数,并把最后活跃分钟回退到进入空闲前。
-            foreach (var (exeId, ps) in _pendingSeg)
+            // 2) 使用段:逐段扣除空闲累进、回退最后活跃分钟。跨零点时前一日的段已关闭并入库,
+            //    这里同样修正它(不在 _openSegments 里 → 排队回写/删除),确保昨天的误记录也被扣掉。
+            foreach (var seg in _idleSegs)
             {
-                if (!_openSegments.TryGetValue(exeId, out var seg)) continue;
-                seg.Fg = Math.Max(0, seg.Fg - ps.Fg);
-                seg.Bg = Math.Max(0, seg.Bg - ps.Bg);
-                seg.LastActiveMinute = ps.LastActiveMinuteBefore;
+                seg.Fg = Math.Max(0, seg.Fg - seg.IdleFg);
+                seg.Bg = Math.Max(0, seg.Bg - seg.IdleBg);
+                seg.LastActiveMinute = seg.PreIdleMinute;
+                seg.InIdle = false;
+                seg.IdleFg = 0;
+                seg.IdleBg = 0;
+
+                // 该段是否仍是某个打开中的段?
+                var openKey = default((long ExeId, bool Fg));
+                var isOpen = false;
+                foreach (var kv in _openSegments)
+                    if (ReferenceEquals(kv.Value, seg)) { openKey = kv.Key; isOpen = true; break; }
+
                 if (!SpansMultipleMinutes(seg))
                 {
-                    // 回退后塌缩为单分钟段:丢弃(§12.2);已入库的排队删除。
+                    // 回退后塌缩为单分钟段:丢弃(§12.2);已入库的排队删除,未落库的从队列撤下。
                     if (seg.DbId != 0) _segmentsToDelete.Add(seg.DbId);
-                    _openSegments.Remove(exeId);
+                    if (isOpen) _openSegments.Remove(openKey);
+                    _segmentsToFinalize.Remove(seg);
                 }
+                else if (!isOpen && !_segmentsToFinalize.Contains(seg))
+                {
+                    // 已关闭(如跨零点的前一日段)且仍跨分钟:排队回写修正后的值。
+                    _segmentsToFinalize.Add(seg);
+                }
+                // 仍打开且跨分钟:下次 Flush 自动回写。
             }
-            _pendingSeg.Clear();
+            _idleSegs.Clear();
         }
 
         // 落盘修正(回写仍打开的多分钟段的新 end_ts/秒数,并处理排队删除)。
@@ -548,13 +573,11 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
         public DateOnly StartLocalDate; // 起始的本地日期(用于跨零点断段)
         public double Fg, Bg;           // 段内前台/后台秒(含小数余量)
         public long DbId;               // 0 = 尚未入库
-    }
 
-    /// <summary>某可执行文件自上次活动以来的段内累计(回溯修正用)。</summary>
-    private sealed class PendingSeg
-    {
-        public double Fg, Bg;                 // 空闲期累进的前台/后台秒(回滚时从段中扣除)
-        public long LastActiveMinuteBefore;   // 进入空闲前该段的最后活跃分钟(回滚时恢复)
+        // 回溺修正用:本次空闲期累进到本段的前台/后台秒,以及进入空闲前的最后活跃分钟。
+        public bool InIdle;
+        public double IdleFg, IdleBg;
+        public long PreIdleMinute;
     }
 
     public IReadOnlyList<LiveUsage> GetSnapshot()

@@ -164,6 +164,8 @@ public sealed partial class MainViewModel : ObservableObject
         _closeToTray = (_repo.GetSetting("close_to_tray") ?? "1") != "0";
         // “离开”阈值(分钟):与采集服务共享同一 TrackingOptions,修改后即时生效。
         _awayThresholdMinutes = (int)Math.Round(_options.AwayThreshold.TotalMinutes);
+        // 详情页「只显示前台」开关:记住上次选择。
+        _foregroundOnly = (_repo.GetSetting("detail_foreground_only") ?? "0") == "1";
 
         _timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _timer.Tick += (_, _) => OnTick();
@@ -191,6 +193,9 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty] private string _dayTotalText = "";
     [ObservableProperty] private string _selectedLaneName = "";
     [ObservableProperty] private bool _hasDailyBreakdown;
+
+    // 详情页开关:只显示前台时间(开启时时间轴/合计只算程序在前台的时长)。
+    [ObservableProperty] private bool _foregroundOnly;
 
     private long _selectedLaneAppId;
 
@@ -483,6 +488,8 @@ public sealed partial class MainViewModel : ObservableObject
             }
 
             var result = _repo.Import(bundle);
+            // 导入可能带来与本地相邻/重叠的段,合并一次(此后不再在每次详情刷新时全表扫)。
+            try { _repo.MergeOverlappingSegments(); } catch { /* 合并失败不影响展示 */ }
             _live.InvalidateTrackModeCache();
             Refresh();
             System.Windows.MessageBox.Show(
@@ -756,6 +763,12 @@ public sealed partial class MainViewModel : ObservableObject
 
     partial void OnSelectedDateChanged(DateTime value) => RefreshDetail();
 
+    partial void OnForegroundOnlyChanged(bool value)
+    {
+        _repo.SetSetting("detail_foreground_only", value ? "1" : "0");
+        RefreshDetail();
+    }
+
     [RelayCommand]
     private void PrevDay() => SelectedDate = SelectedDate.AddDays(-1);
 
@@ -765,9 +778,6 @@ public sealed partial class MainViewModel : ObservableObject
     [RelayCommand]
     private void RefreshDetail()
     {
-        // 合并因采集进程重启而跨 run 产生的重叠/相邻段,保证详情/时间轴展示干净。
-        try { _repo.MergeOverlappingSegments(); } catch { /* 合并失败不影响展示 */ }
-
         // 选定本地日期的 [0:00, 次日0:00) 窗口 → UTC 秒。
         var dayStartLocal = DateTime.SpecifyKind(SelectedDate.Date, DateTimeKind.Local);
         var fromTs = new DateTimeOffset(dayStartLocal).ToUnixTimeSeconds();
@@ -775,25 +785,65 @@ public sealed partial class MainViewModel : ObservableObject
 
         var segments = _repo.GetSegmentsInRange(fromTs, toTs);
 
-        // 按应用分组成泳道。
-        var lanes = new Dictionary<long, (string Name, string? Path, long Total, List<TimelineSegmentVm> Segs)>();
+        // 按应用分组(段已按 app、start 排序)。
+        var segsByApp = new Dictionary<long, (string Name, string? Path, List<SegmentRow> Rows)>();
         foreach (var s in segments)
         {
-            var clampStart = Math.Max(s.StartTs, fromTs);
-            var clampEnd = Math.Min(s.EndTs, toTs);
-            if (clampEnd <= clampStart) continue;
+            if (!segsByApp.TryGetValue(s.AppId, out var g))
+                g = (s.DisplayName, s.ExePath, new List<SegmentRow>());
+            if (g.Path is null && s.ExePath is not null) g = g with { Path = s.ExePath };
+            g.Rows.Add(s);
+            segsByApp[s.AppId] = g;
+        }
 
-            var startFraction = (clampStart - fromTs) / 86400.0;
-            var widthFraction = (clampEnd - clampStart) / 86400.0;
-            var fill = s.FgSeconds >= s.BgSeconds ? FgBrush : BgBrush;
-            var tip = $"{ToLocalHm(s.StartTs)}–{ToLocalHm(s.EndTs)}  前台 {Format(s.FgSeconds)} / 后台 {Format(s.BgSeconds)}";
+        // 生成泳道。ForegroundOnly=开:逐段渲染前台部分(纯前台段=整段,精确);
+        // 关:合并相邻段为使用时段(与原效果一致),按主色着色。
+        var lanes = new Dictionary<long, (string Name, string? Path, long Total, List<TimelineSegmentVm> Segs)>();
+        foreach (var (appId, g) in segsByApp)
+        {
+            long total = 0;
+            var vms = new List<TimelineSegmentVm>();
 
-            if (!lanes.TryGetValue(s.AppId, out var lane))
-                lane = (s.DisplayName, s.ExePath, 0, new List<TimelineSegmentVm>());
-            lane.Total += s.FgSeconds + s.BgSeconds;
-            if (lane.Path is null && s.ExePath is not null) lane = lane with { Path = s.ExePath };
-            lane.Segs.Add(new TimelineSegmentVm { StartFraction = startFraction, WidthFraction = widthFraction, Fill = fill, Tooltip = tip });
-            lanes[s.AppId] = lane;
+            if (ForegroundOnly)
+            {
+                foreach (var s in g.Rows)
+                {
+                    if (s.FgSeconds <= 0) continue;   // 只看前台:跳过纯后台段
+                    var cs = Math.Max(s.StartTs, fromTs);
+                    var ce = Math.Min(s.EndTs, toTs);
+                    if (ce <= cs) continue;
+                    var segTotal = s.FgSeconds + s.BgSeconds;
+                    var frac = segTotal > 0 ? (double)s.FgSeconds / segTotal : 1.0;   // 纯前台段=1 → 整段精确
+                    total += s.FgSeconds;
+                    vms.Add(new TimelineSegmentVm
+                    {
+                        StartFraction = (cs - fromTs) / 86400.0,
+                        WidthFraction = (ce - cs) * frac / 86400.0,
+                        Fill = FgBrush,
+                        Tooltip = $"{ToLocalHm(s.StartTs)}  前台 {Format(s.FgSeconds)}",
+                    });
+                }
+            }
+            else
+            {
+                foreach (var (start, end, fg, bg) in MergePeriods(g.Rows))
+                {
+                    var cs = Math.Max(start, fromTs);
+                    var ce = Math.Min(end, toTs);
+                    if (ce <= cs) continue;
+                    total += fg + bg;
+                    vms.Add(new TimelineSegmentVm
+                    {
+                        StartFraction = (cs - fromTs) / 86400.0,
+                        WidthFraction = (ce - cs) / 86400.0,
+                        Fill = fg >= bg ? FgBrush : BgBrush,
+                        Tooltip = $"{ToLocalHm(start)}–{ToLocalHm(end)}  前台 {Format(fg)} / 后台 {Format(bg)}",
+                    });
+                }
+            }
+
+            if (vms.Count == 0) continue;   // 只看前台时,纯后台应用不显示
+            lanes[appId] = (g.Name, g.Path, total, vms);
         }
 
         TimelineLanes.Clear();
@@ -844,19 +894,50 @@ public sealed partial class MainViewModel : ObservableObject
         var dayStartLocal = DateTime.SpecifyKind(SelectedDate.Date, DateTimeKind.Local);
         var fromTs = new DateTimeOffset(dayStartLocal).ToUnixTimeSeconds();
         var toTs = fromTs + 86400;
-        foreach (var s in _repo.GetSegmentsInRange(fromTs, toTs))
+        var rows = _repo.GetSegmentsInRange(fromTs, toTs).Where(s => s.AppId == appId).ToList();
+        if (ForegroundOnly)
         {
-            if (s.AppId != appId) continue;
-            var dur = s.FgSeconds + s.BgSeconds;
-            var dot = s.FgSeconds >= s.BgSeconds ? FgBrush : BgBrush;
-            DaySegments.Add(new SegmentDetailVm(
-                $"{ToLocalHm(s.StartTs)} – {ToLocalHm(s.EndTs)}",
-                Format(dur),
-                $"前台 {Format(s.FgSeconds)} · 后台 {Format(s.BgSeconds)}",
-                dot));
+            // 只看前台:逐段列出前台时长(跳过纯后台段)。
+            foreach (var s in rows)
+            {
+                if (s.FgSeconds <= 0) continue;
+                DaySegments.Add(new SegmentDetailVm(
+                    $"{ToLocalHm(s.StartTs)} – {ToLocalHm(s.EndTs)}",
+                    Format(s.FgSeconds),
+                    $"前台 {Format(s.FgSeconds)}",
+                    FgBrush));
+            }
+        }
+        else
+        {
+            // 全部:合并相邻段为使用时段(与原效果一致)。
+            foreach (var (start, end, fg, bg) in MergePeriods(rows))
+            {
+                DaySegments.Add(new SegmentDetailVm(
+                    $"{ToLocalHm(start)} – {ToLocalHm(end)}",
+                    Format(fg + bg),
+                    $"前台 {Format(fg)} · 后台 {Format(bg)}",
+                    fg >= bg ? FgBrush : BgBrush));
+            }
         }
 
         HasDailyBreakdown = true;
+    }
+
+    /// <summary>把同一应用按起始排序的段合并为使用时段(相邻/重叠即同段),用于「全部」视图还原合并后的整条形。</summary>
+    private static List<(long Start, long End, long Fg, long Bg)> MergePeriods(IReadOnlyList<SegmentRow> rowsSortedByStart)
+    {
+        var result = new List<(long, long, long, long)>();
+        bool has = false;
+        long start = 0, end = 0, fg = 0, bg = 0;
+        foreach (var s in rowsSortedByStart)
+        {
+            if (!has) { has = true; start = s.StartTs; end = s.EndTs; fg = s.FgSeconds; bg = s.BgSeconds; }
+            else if (s.StartTs <= end) { end = Math.Max(end, s.EndTs); fg += s.FgSeconds; bg += s.BgSeconds; }
+            else { result.Add((start, end, fg, bg)); start = s.StartTs; end = s.EndTs; fg = s.FgSeconds; bg = s.BgSeconds; }
+        }
+        if (has) result.Add((start, end, fg, bg));
+        return result;
     }
 
     private void ClearDailyBreakdown()

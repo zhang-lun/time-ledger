@@ -287,6 +287,64 @@
                 </Setter.Value>
             </Setter>
         </Style>
+
+        <!-- 开关(拨动式):用于「只显示前台」等布尔选项 -->
+        <Style x:Key="ToggleSwitch" TargetType="CheckBox">
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Foreground" Value="#374151" />
+            <Setter Property="FontSize" Value="13" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="CheckBox">
+                        <StackPanel Orientation="Horizontal" Background="Transparent">
+                            <Border x:Name="Track" Width="38" Height="22" CornerRadius="11">
+                                <Border.Background>
+                                    <SolidColorBrush Color="#CBD5E1" />
+                                </Border.Background>
+                                <Border x:Name="Thumb" Width="16" Height="16" CornerRadius="8" Background="White"
+                                        HorizontalAlignment="Left" Margin="3,0,0,0">
+                                    <Border.RenderTransform>
+                                        <TranslateTransform x:Name="ThumbShift" X="0" />
+                                    </Border.RenderTransform>
+                                    <Border.Effect>
+                                        <DropShadowEffect BlurRadius="3" ShadowDepth="0.5" Opacity="0.3" Color="#000000" />
+                                    </Border.Effect>
+                                </Border>
+                            </Border>
+                            <ContentPresenter VerticalAlignment="Center" Margin="8,0,0,0" />
+                        </StackPanel>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Trigger.EnterActions>
+                                    <BeginStoryboard>
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetName="ThumbShift" Storyboard.TargetProperty="X"
+                                                             To="16" Duration="0:0:0.15" DecelerationRatio="0.6" />
+                                            <ColorAnimation Storyboard.TargetName="Track" Storyboard.TargetProperty="Background.Color"
+                                                            To="#2563EB" Duration="0:0:0.15" />
+                                        </Storyboard>
+                                    </BeginStoryboard>
+                                </Trigger.EnterActions>
+                                <Trigger.ExitActions>
+                                    <BeginStoryboard>
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetName="ThumbShift" Storyboard.TargetProperty="X"
+                                                             To="0" Duration="0:0:0.15" DecelerationRatio="0.6" />
+                                            <ColorAnimation Storyboard.TargetName="Track" Storyboard.TargetProperty="Background.Color"
+                                                            To="#CBD5E1" Duration="0:0:0.15" />
+                                        </Storyboard>
+                                    </BeginStoryboard>
+                                </Trigger.ExitActions>
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Track" Property="Opacity" Value="0.85" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
     </Window.Resources>
 
     <Grid>
@@ -537,6 +595,9 @@
                         <!-- 顶部:日期导航 -->
                         <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
                             <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
+                                <CheckBox Content="只显示前台" IsChecked="{Binding ForegroundOnly}"
+                                          Style="{StaticResource ToggleSwitch}" Margin="0,0,16,0"
+                                          ToolTip="开启后时间轴与合计只统计程序处于前台的时间" />
                                 <Button Content="◀" Width="30" Height="28" Margin="0,0,6,0" Cursor="Hand"
                                         Background="#EEF2FF" Foreground="#2563EB" BorderThickness="0"
                                         Command="{Binding PrevDayCommand}" />

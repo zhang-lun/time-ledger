@@ -317,7 +317,7 @@ public sealed class TrackingRepository
             sel.CommandText = """
                 SELECT id, executable_id, device_id, start_ts, end_ts, fg_seconds, bg_seconds
                 FROM   usage_segment
-                ORDER  BY executable_id, device_id, start_ts, id;
+                ORDER  BY executable_id, device_id, (fg_seconds > 0) DESC, start_ts, id;
                 """;
             using var reader = sel.ExecuteReader();
             while (reader.Read())
@@ -337,6 +337,7 @@ public sealed class TrackingRepository
             while (j < rows.Count
                    && rows[j].ExeId == head.ExeId
                    && rows[j].Dev == head.Dev
+                   && (rows[j].Fg > 0) == (head.Fg > 0)   // 同类(前台/后台)才合并,避免把纯前台段并进后台段
                    && rows[j].Start <= end)          // 无完整空闲分钟 → 同段
             {
                 end = Math.Max(end, rows[j].End);
@@ -766,11 +767,13 @@ public sealed class TrackingRepository
 
         foreach (var e in bundle.Executables)
         {
+            // 归一化传入指纹(去掉 MSIX 路径版本号),使旧包/跨版本的 Store 应用能与本机对齐,不再产生重复条目。
+            var fp = PackagedAppPath.Normalize(e.Fingerprint) ?? e.Fingerprint;
             using (var find = conn.CreateCommand())
             {
                 find.Transaction = tx;
                 find.CommandText = "SELECT id FROM executable WHERE fingerprint = $fp LIMIT 1;";
-                find.Parameters.AddWithValue("$fp", e.Fingerprint);
+                find.Parameters.AddWithValue("$fp", fp);
                 var res = find.ExecuteScalar();
                 if (res is not null and not DBNull)
                 {
@@ -791,7 +794,7 @@ public sealed class TrackingRepository
                     SELECT last_insert_rowid();
                     """;
                 ins.Parameters.AddWithValue("$app", localAppId);
-                ins.Parameters.AddWithValue("$fp", e.Fingerprint);
+                ins.Parameters.AddWithValue("$fp", fp);
                 ins.Parameters.AddWithValue("$name", e.ExeName);
                 ins.Parameters.AddWithValue("$path", (object?)e.ExePath ?? DBNull.Value);
                 ins.Parameters.AddWithValue("$desc", (object?)e.FileDescription ?? DBNull.Value);
