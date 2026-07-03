@@ -149,6 +149,30 @@ public sealed class TrackingRepository
         return list;
     }
 
+    /// <summary>
+    /// 关注应用在 [fromTs, toTs) 窗口内的前台秒数(按 app 汇总)。
+    /// 段不跨本地零点,按 start_ts 落入窗口即归该日;fg_seconds 为该段全部前台秒。用于「今日前台」列。
+    /// </summary>
+    public IReadOnlyDictionary<long, long> GetForegroundByAppInRange(long fromTs, long toTs)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT e.app_id, COALESCE(SUM(s.fg_seconds), 0)
+            FROM   usage_segment s
+            JOIN   executable e ON e.id = s.executable_id
+            JOIN   app a        ON a.id = e.app_id
+            WHERE  a.track_mode = 'ALWAYS' AND s.start_ts >= $from AND s.start_ts < $to
+            GROUP  BY e.app_id;
+            """;
+        cmd.Parameters.AddWithValue("$from", fromTs);
+        cmd.Parameters.AddWithValue("$to", toTs);
+        var map = new Dictionary<long, long>();
+        using var r = cmd.ExecuteReader();
+        while (r.Read()) map[r.GetInt64(0)] = r.GetInt64(1);
+        return map;
+    }
+
     /// <summary>读取某个应用的详情(聚合 app + 代表性 executable + 用量),供详情面板展示。</summary>
     public AppDetails? GetAppDetails(long appId)
     {

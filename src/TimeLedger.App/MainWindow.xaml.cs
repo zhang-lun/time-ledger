@@ -25,6 +25,7 @@ public partial class MainWindow : Window
             is not System.ComponentModel.ICollectionViewLiveShaping shaping) return;
 
         shaping.LiveSortingProperties.Add(nameof(WhitelistRowVm.DisplayName));
+        shaping.LiveSortingProperties.Add(nameof(WhitelistRowVm.TodayForegroundSeconds));
         shaping.LiveSortingProperties.Add(nameof(WhitelistRowVm.ForegroundSeconds));
         shaping.LiveSortingProperties.Add(nameof(WhitelistRowVm.CumulativeSeconds));
         shaping.LiveSortingProperties.Add(nameof(WhitelistRowVm.LastUsedTs));

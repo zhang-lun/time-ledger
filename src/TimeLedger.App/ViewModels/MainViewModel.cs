@@ -46,6 +46,8 @@ public sealed partial class WhitelistRowVm : ObservableObject, IEditableRow
 
     [ObservableProperty] private ImageSource? _icon;
     [ObservableProperty] private string _displayName = "";
+    [ObservableProperty] private string _todayForeground = "";
+    [ObservableProperty] private long _todayForegroundSeconds;
     [ObservableProperty] private string _foreground = "";
     [ObservableProperty] private long _foregroundSeconds;
     [ObservableProperty] private string _cumulative = "";
@@ -325,6 +327,9 @@ public sealed partial class MainViewModel : ObservableObject
     {
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var live = _live.GetSnapshot().ToDictionary(x => x.AppId);
+        // 今日(本地日)窗口,用于「今日前台」列。
+        var todayFrom = new DateTimeOffset(DateTime.SpecifyKind(DateTime.Today, DateTimeKind.Local)).ToUnixTimeSeconds();
+        var todayFgMap = _repo.GetForegroundByAppInRange(todayFrom, todayFrom + 86400);
         var byId = new Dictionary<long, WhitelistRowVm>();
         foreach (var r in WhitelistRows) byId[r.AppId] = r;
         var seen = new HashSet<long>();
@@ -343,6 +348,8 @@ public sealed partial class MainViewModel : ObservableObject
             // 程序退出内存清零后由已落库值兜底,避免总量回退。
             var curFg = Math.Max(liveFg, a.ForegroundCurRun);
             var fg = a.ForegroundExclRun + curFg;
+            // 今日前台:今天已落库前台段合计 + 当前运行未落库的前台增量(最近数秒,归今天)。
+            var todayFg = (todayFgMap.TryGetValue(a.AppId, out var tf) ? tf : 0) + Math.Max(0, liveFg - a.ForegroundCurRun);
             // 累计走统一口径:max(数据库总量, 历史排除本次 + 内存本次, 历史下限),保证只增不减且与实时页一致。
             var dbTotalAll = a.TotalExclRun + a.TotalCurRun;
             var total = ResolveCumulative(a.AppId, dbTotalAll, a.TotalExclRun, liveTotal);
@@ -356,6 +363,8 @@ public sealed partial class MainViewModel : ObservableObject
             {
                 item.Icon = IconLoader.Load(a.ExePath);
                 if (!item.IsEditing) item.DisplayName = a.DisplayName;
+                item.TodayForegroundSeconds = todayFg;
+                item.TodayForeground = Format(todayFg);
                 item.ForegroundSeconds = fg;
                 item.Foreground = Format(fg);
                 item.CumulativeSeconds = total;
@@ -370,6 +379,8 @@ public sealed partial class MainViewModel : ObservableObject
                 {
                     Icon = IconLoader.Load(a.ExePath),
                     DisplayName = a.DisplayName,
+                    TodayForegroundSeconds = todayFg,
+                    TodayForeground = Format(todayFg),
                     ForegroundSeconds = fg,
                     Foreground = Format(fg),
                     CumulativeSeconds = total,

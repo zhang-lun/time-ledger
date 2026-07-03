@@ -530,9 +530,11 @@
                                         </DataTemplate>
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
-                                <DataGridTextColumn Header="前台时间" Binding="{Binding Foreground}" Width="130"
+                                <DataGridTextColumn Header="今日前台" Binding="{Binding TodayForeground}" Width="110"
+                                                    SortMemberPath="TodayForegroundSeconds" />
+                                <DataGridTextColumn Header="累计前台" Binding="{Binding Foreground}" Width="110"
                                                     SortMemberPath="ForegroundSeconds" />
-                                <DataGridTextColumn Header="累计时间" Binding="{Binding Cumulative}" Width="130"
+                                <DataGridTextColumn Header="累计时间" Binding="{Binding Cumulative}" Width="110"
                                                     SortMemberPath="CumulativeSeconds" />
                                 <DataGridTextColumn Header="最近使用" Binding="{Binding LastUsed}" Width="120"
                                                     SortMemberPath="LastUsedTs" />
