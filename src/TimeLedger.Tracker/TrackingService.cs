@@ -682,7 +682,8 @@ public sealed class TrackingService : BackgroundService, ILiveUsageProvider
                 if (kv.Value.AppId == appId) exeIds.Add(kv.Value.ExeId);
 
             foreach (var exeId in exeIds)
-                _openSegments.Remove(exeId);
+                foreach (var key in _openSegments.Keys.Where(k => k.ExeId == exeId).ToList())
+                    _openSegments.Remove(key);
 
             // 清掉本次运行内存累计与相关状态;进程若仍在运行,下拍会以零重新计数。
             _runTotals.Remove(appId);

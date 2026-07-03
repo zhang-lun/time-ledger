@@ -17,8 +17,12 @@ public partial class App : System.Windows.Application
     private IHost? _host;
     private TrayIcon? _tray;
     private MainWindow? _window;
+    private GlobalHotkey? _hotkey;
     private bool _exiting;
     private System.Threading.Mutex? _singleInstanceMutex;
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
 
     protected override async void OnStartup(StartupEventArgs e)
     {
@@ -94,6 +98,9 @@ public partial class App : System.Windows.Application
         _window.Icon = AppIconFactory.CreateImageSource();
         _window.Closing += OnMainWindowClosing;
 
+        // 全局热键 Win+~:后台→前台,前台→最小化。窗口隐藏到托盘时也生效。
+        _hotkey = new GlobalHotkey(_window, ToggleMainWindow);
+
         // 开机自启(带 --minimized)时静默驻留托盘,不弹主窗口;手动启动则正常显示。
         var startMinimized = false;
         foreach (var a in e.Args)
@@ -110,6 +117,22 @@ public partial class App : System.Windows.Application
         if (_window.WindowState == WindowState.Minimized)
             _window.WindowState = WindowState.Normal;
         _window.Activate();
+    }
+
+    /// <summary>全局热键回调:主窗口在前台则隐藏到托盘(不留任务栏),否则拉到前台。</summary>
+    private void ToggleMainWindow()
+    {
+        if (_window is null) return;
+
+        var handle = new System.Windows.Interop.WindowInteropHelper(_window).Handle;
+        var isForeground = _window.IsVisible
+            && _window.WindowState != WindowState.Minimized
+            && GetForegroundWindow() == handle;
+
+        if (isForeground)
+            _window.Hide();
+        else
+            ShowMainWindow();
     }
 
     /// <summary>关闭主窗口:按配置决定隐藏到托盘还是直接退出。</summary>
@@ -136,12 +159,14 @@ public partial class App : System.Windows.Application
     private void ExitApp()
     {
         _exiting = true;
+        _hotkey?.Dispose();
         _tray?.Dispose();
         Shutdown();
     }
 
     protected override async void OnExit(ExitEventArgs e)
     {
+        _hotkey?.Dispose();
         _tray?.Dispose();
         if (_host is not null)
         {

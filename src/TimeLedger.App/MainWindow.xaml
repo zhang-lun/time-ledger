@@ -6,7 +6,8 @@
         xmlns:local="clr-namespace:TimeLedger.App"
         mc:Ignorable="d"
         Title="Time Ledger" Height="580" Width="900"
-        Background="#F3F4F6" FontFamily="Segoe UI, Microsoft YaHei UI">
+        Background="#F3F4F6" FontFamily="Segoe UI, Microsoft YaHei UI"
+        KeyDown="Window_KeyDown">
     <Window.Resources>
 
         <local:BoolToVisibilityConverter x:Key="BoolToVis" />
