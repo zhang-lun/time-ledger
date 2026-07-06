@@ -29,4 +29,7 @@ public interface ILiveUsageProvider
 
     /// <summary>立即更新采集端内存中某应用的显示名(重命名后即时反映到实时页,避免被旧快照名覆盖)。</summary>
     void ApplyDisplayName(long appId, string name);
+
+    /// <summary>清空某应用本次运行的内存用量(清除统计后调用,使实时/累计立即归零)。</summary>
+    void ResetRunTotals(long appId);
 }

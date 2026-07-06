@@ -52,6 +52,16 @@ public partial class MainWindow : Window
         return "未知";
     }
 
+    /// <summary>前台时按 Esc 隐藏窗口到托盘(不留任务栏,与 Win+~ 一致);重命名输入框已自行处理 Esc。</summary>
+    private void Window_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape)
+        {
+            Hide();
+            e.Handled = true;
+        }
+    }
+
     /// <summary>关注列表:默认按最近使用(LRU)降序,并启用实时排序,使每秒变化的数值即时重排。</summary>
     private void SetupWhitelistSorting(MainViewModel vm)
     {

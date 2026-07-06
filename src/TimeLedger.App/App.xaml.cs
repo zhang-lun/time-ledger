@@ -20,6 +20,9 @@ public partial class App : System.Windows.Application
     private bool _exiting;
     private System.Threading.Mutex? _singleInstanceMutex;
 
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
@@ -121,11 +124,17 @@ public partial class App : System.Windows.Application
         _window.Activate();
     }
 
-    /// <summary>全局热键:可见且非最小化时隐藏到托盘,否则显示并激活。</summary>
+    /// <summary>全局热键回调:主窗口在前台则隐藏到托盘(不留任务栏),否则拉到前台。</summary>
     private void ToggleMainWindow()
     {
         if (_window is null) return;
-        if (_window.IsVisible && _window.WindowState != WindowState.Minimized)
+
+        var handle = new System.Windows.Interop.WindowInteropHelper(_window).Handle;
+        var isForeground = _window.IsVisible
+            && _window.WindowState != WindowState.Minimized
+            && GetForegroundWindow() == handle;
+
+        if (isForeground)
             _window.Hide();
         else
             ShowMainWindow();

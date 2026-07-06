@@ -454,6 +454,22 @@ public sealed class TrackingRepository
         cmd.ExecuteNonQuery();
     }
 
+    /// <summary>
+    /// 清除某个应用的全部落盘统计数据:删除其名下所有 executable 的 usage_segment 记录。
+    /// 仅清空累计用量,保留 app / executable 元数据(显示名、路径、附件等)。
+    /// </summary>
+    public void ClearAppStats(long appId)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            DELETE FROM usage_segment
+            WHERE executable_id IN (SELECT id FROM executable WHERE app_id = $app);
+            """;
+        cmd.Parameters.AddWithValue("$app", appId);
+        cmd.ExecuteNonQuery();
+    }
+
     /// <summary>修改逻辑应用的显示名(仅改 app.display_name,不影响指纹匹配与已有统计)。</summary>
     public void RenameApp(long appId, string displayName)
     {
