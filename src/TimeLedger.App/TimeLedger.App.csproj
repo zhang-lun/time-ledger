@@ -19,6 +19,14 @@
     <UseWindowsForms>true</UseWindowsForms>
   </PropertyGroup>
 
+  <!-- 编译时间戳(YYYYMMDD.HHmm),嵌入为程序集元数据,供「?」按钮显示编译版本。 -->
+  <PropertyGroup>
+    <BuildTime>$([System.DateTime]::Now.ToString("yyyyMMdd.HHmm"))</BuildTime>
+  </PropertyGroup>
+  <ItemGroup>
+    <AssemblyMetadata Include="BuildTime" Value="$(BuildTime)" />
+  </ItemGroup>
+
   <PropertyGroup Condition="'$(Configuration)' == 'Debug'">
     <ApplicationIcon>..\..\assets\icons\app-debug.ico</ApplicationIcon>
   </PropertyGroup>

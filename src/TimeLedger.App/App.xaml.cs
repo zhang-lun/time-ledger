@@ -75,6 +75,7 @@ public partial class App : System.Windows.Application
                 services.AddHostedService(sp => sp.GetRequiredService<TrackingService>());
 
                 // 展示:视图模型 + 主窗口
+                services.AddSingleton<HotKeyController>();
                 services.AddSingleton<MainViewModel>();
                 services.AddSingleton<MainWindow>();
             })
@@ -94,6 +95,14 @@ public partial class App : System.Windows.Application
         _window.Icon = AppIconFactory.CreateImageSource();
         _window.Closing += OnMainWindowClosing;
 
+        // 绑定全局显示/隐藏热键(需窗口 HWND;EnsureHandle 即使未 Show 也能创建句柄)。
+        try
+        {
+            var hwnd = new System.Windows.Interop.WindowInteropHelper(_window).EnsureHandle();
+            _host.Services.GetRequiredService<HotKeyController>().Attach(hwnd, ToggleMainWindow);
+        }
+        catch { /* 热键注册失败不影响主功能 */ }
+
         // 开机自启(带 --minimized)时静默驻留托盘,不弹主窗口;手动启动则正常显示。
         var startMinimized = false;
         foreach (var a in e.Args)
@@ -110,6 +119,16 @@ public partial class App : System.Windows.Application
         if (_window.WindowState == WindowState.Minimized)
             _window.WindowState = WindowState.Normal;
         _window.Activate();
+    }
+
+    /// <summary>全局热键:可见且非最小化时隐藏到托盘,否则显示并激活。</summary>
+    private void ToggleMainWindow()
+    {
+        if (_window is null) return;
+        if (_window.IsVisible && _window.WindowState != WindowState.Minimized)
+            _window.Hide();
+        else
+            ShowMainWindow();
     }
 
     /// <summary>关闭主窗口:按配置决定隐藏到托盘还是直接退出。</summary>
@@ -142,6 +161,7 @@ public partial class App : System.Windows.Application
 
     protected override async void OnExit(ExitEventArgs e)
     {
+        try { _host?.Services.GetService<HotKeyController>()?.Dispose(); } catch { /* 忽略 */ }
         _tray?.Dispose();
         if (_host is not null)
         {

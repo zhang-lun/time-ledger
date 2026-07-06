@@ -18,6 +18,40 @@ public partial class MainWindow : Window
         Loaded += (_, _) => SetupWhitelistSorting(viewModel);
     }
 
+    private System.DateTime _versionPopupClosedAt;
+
+    /// <summary>点击左上角「?」:切换灰色浮窗显示编译版本(YYYYMMDD.HHmm);再次点击或点其它处消失。</summary>
+    private void HelpButton_Click(object sender, RoutedEventArgs e)
+    {
+        // StaysOpen=False:浮窗打开时点「?」会先因点击外部而关闭(触发 Closed)。
+        // 若刚刚关闭(极短时间内),本次点击视为「收起」,不再重新打开。
+        if ((System.DateTime.UtcNow - _versionPopupClosedAt).TotalMilliseconds < 250) return;
+        VersionText.Text = GetBuildVersion();
+        VersionPopup.IsOpen = true;
+    }
+
+    private void VersionPopup_Closed(object sender, System.EventArgs e)
+        => _versionPopupClosedAt = System.DateTime.UtcNow;
+
+    /// <summary>编译时间戳:优先读程序集元数据 BuildTime,兜底用可执行文件写入时间。</summary>
+    private static string GetBuildVersion()
+    {
+        var meta = System.Reflection.Assembly.GetExecutingAssembly()
+            .GetCustomAttributes(typeof(System.Reflection.AssemblyMetadataAttribute), false)
+            .OfType<System.Reflection.AssemblyMetadataAttribute>()
+            .FirstOrDefault(a => a.Key == "BuildTime");
+        if (!string.IsNullOrEmpty(meta?.Value)) return meta!.Value!;
+
+        try
+        {
+            var path = Environment.ProcessPath;
+            if (!string.IsNullOrEmpty(path) && System.IO.File.Exists(path))
+                return System.IO.File.GetLastWriteTime(path).ToString("yyyyMMdd.HHmm");
+        }
+        catch { /* 忽略 */ }
+        return "未知";
+    }
+
     /// <summary>关注列表:默认按最近使用(LRU)降序,并启用实时排序,使每秒变化的数值即时重排。</summary>
     private void SetupWhitelistSorting(MainViewModel vm)
     {

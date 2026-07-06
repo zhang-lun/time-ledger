@@ -135,6 +135,9 @@ public sealed record DailyBarVm(string DateText, string TotalText, double BarWid
 /// <summary>选定日期内某应用的一个使用时段(右侧明细列表用)。</summary>
 public sealed record SegmentDetailVm(string TimeRange, string DurationText, string FgBgText, Brush Dot);
 
+/// <summary>显示/隐藏热键的可选按键(标签 + 虚拟键码;Vk=0 表示禁用)。</summary>
+public sealed record HotKeyKeyOption(string Label, uint Vk);
+
 public sealed partial class MainViewModel : ObservableObject
 {
     private readonly ILiveUsageProvider _live;
@@ -142,6 +145,7 @@ public sealed partial class MainViewModel : ObservableObject
     private readonly AppLauncher _launcher;
     private readonly RunContext _runContext;
     private readonly TrackingOptions _options;
+    private readonly HotKeyController _hotKeys;
     private readonly System.Windows.Threading.DispatcherTimer _timer;
 
     // 时间轴轨道当前像素宽(由视图在尺寸变化时写入),段落/刻度按 比例×此宽 定位。
@@ -151,13 +155,14 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty]
     private int _selectedTab;
 
-    public MainViewModel(ILiveUsageProvider live, TrackingRepository repo, AppLauncher launcher, RunContext runContext, Database db, TrackingOptions options)
+    public MainViewModel(ILiveUsageProvider live, TrackingRepository repo, AppLauncher launcher, RunContext runContext, Database db, TrackingOptions options, HotKeyController hotKeys)
     {
         _live = live;
         _repo = repo;
         _launcher = launcher;
         _runContext = runContext;
         _options = options;
+        _hotKeys = hotKeys;
         DbPath = db.DbPath;
         SelectedTab = 1;   // 默认打开「关注」页
 
@@ -168,6 +173,15 @@ public sealed partial class MainViewModel : ObservableObject
         _awayThresholdMinutes = (int)Math.Round(_options.AwayThreshold.TotalMinutes);
         // 详情页「只显示前台」开关:记住上次选择。
         _foregroundOnly = (_repo.GetSetting("detail_foreground_only") ?? "0") == "1";
+        // 关注页「只显示今日」开关:记住上次选择。
+        _whitelistTodayOnly = (_repo.GetSetting("whitelist_today_only") ?? "0") == "1";
+        // 显示/隐藏热键:从控制器当前值初始化 UI(直写 backing field,不触发保存)。
+        _hkWin = (_hotKeys.Mods & HotKeyController.ModWin) != 0;
+        _hkCtrl = (_hotKeys.Mods & HotKeyController.ModCtrl) != 0;
+        _hkAlt = (_hotKeys.Mods & HotKeyController.ModAlt) != 0;
+        _hkShift = (_hotKeys.Mods & HotKeyController.ModShift) != 0;
+        _hkKey = HotKeyKeys.FirstOrDefault(k => k.Vk == _hotKeys.Vk) ?? HotKeyKeys[0];
+        _hotKeyPreview = FormatHotKey(_hotKeys.Mods, _hotKeys.Vk);
 
         _timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _timer.Tick += (_, _) => OnTick();
@@ -198,6 +212,20 @@ public sealed partial class MainViewModel : ObservableObject
 
     // 详情页开关:只显示前台时间(开启时时间轴/合计只算程序在前台的时长)。
     [ObservableProperty] private bool _foregroundOnly;
+
+    // 关注页开关:只显示今天有前台使用的应用。
+    [ObservableProperty] private bool _whitelistTodayOnly;
+
+    // 显示/隐藏全局热键配置(修饰键 + 按键 + 预览文本)。
+    [ObservableProperty] private bool _hkWin;
+    [ObservableProperty] private bool _hkCtrl;
+    [ObservableProperty] private bool _hkAlt;
+    [ObservableProperty] private bool _hkShift;
+    [ObservableProperty] private HotKeyKeyOption? _hkKey;
+    [ObservableProperty] private string _hotKeyPreview = "";
+
+    /// <summary>热键可选按键列表(修饰键用勾选框,本键用下拉)。</summary>
+    public IReadOnlyList<HotKeyKeyOption> HotKeyKeys { get; } = BuildHotKeyKeys();
 
     private long _selectedLaneAppId;
 
@@ -330,19 +358,19 @@ public sealed partial class MainViewModel : ObservableObject
         // 今日(本地日)窗口,用于「今日前台」列。
         var todayFrom = new DateTimeOffset(DateTime.SpecifyKind(DateTime.Today, DateTimeKind.Local)).ToUnixTimeSeconds();
         var todayFgMap = _repo.GetForegroundByAppInRange(todayFrom, todayFrom + 86400);
+        // 各应用最后一次「前台」活动时间,用于「最近使用」列。
+        var lastFgMap = _repo.GetLastForegroundByApp();
         var byId = new Dictionary<long, WhitelistRowVm>();
         foreach (var r in WhitelistRows) byId[r.AppId] = r;
         var seen = new HashSet<long>();
 
         foreach (var a in _repo.GetWhitelistRows(_runContext.RunStartTs))
         {
-            seen.Add(a.AppId);
-            long liveFg = 0, liveTotal = 0, openedTs = 0;
+            long liveFg = 0, liveTotal = 0;
             if (live.TryGetValue(a.AppId, out var lu))
             {
                 liveFg = lu.ForegroundSeconds;
                 liveTotal = lu.ForegroundSeconds + lu.BackgroundSeconds;
-                openedTs = lu.OpenedTs;
             }
             // 本次运行量取"内存实时"与"已落库本次"的较大者:运行中内存领先(平滑跳秒),
             // 程序退出内存清零后由已落库值兜底,避免总量回退。
@@ -350,14 +378,21 @@ public sealed partial class MainViewModel : ObservableObject
             var fg = a.ForegroundExclRun + curFg;
             // 今日前台:今天已落库前台段合计 + 当前运行未落库的前台增量(最近数秒,归今天)。
             var todayFg = (todayFgMap.TryGetValue(a.AppId, out var tf) ? tf : 0) + Math.Max(0, liveFg - a.ForegroundCurRun);
+
+            // 「只显示今日」:跳过今天没有前台使用的应用(不加入 seen → 若已在列表则被移除)。
+            if (WhitelistTodayOnly && todayFg <= 0) continue;
+            seen.Add(a.AppId);
             // 累计走统一口径:max(数据库总量, 历史排除本次 + 内存本次, 历史下限),保证只增不减且与实时页一致。
             var dbTotalAll = a.TotalExclRun + a.TotalCurRun;
             var total = ResolveCumulative(a.AppId, dbTotalAll, a.TotalExclRun, liveTotal);
-            // 「最近使用」= 运行中显示「本次打开时间」(进程启动时刻,稳定不跳动);
-            // 未运行则用库中最后使用时间。打开时间读不到时回退到库值/当前时刻。
-            var lastUsedTs = liveTotal > 0
-                ? (openedTs > 0 ? openedTs : (a.LastUsed > 0 ? a.LastUsed : now))
-                : a.LastUsed;
+            // 「最近使用」= 最后一次「前台」活动时间:当前正处于前台(有未落库前台增量)显示"刚刚";
+            // 否则取库中该应用最后的前台段结束时刻;从无前台记录时退化到最后活动时间。
+            // (改用前台活动时间,修复:后台常驻/跨零点长期运行的应用「最近使用」显示错误的问题)
+            var lastFg = lastFgMap.TryGetValue(a.AppId, out var lf) ? lf : 0;
+            long lastUsedTs;
+            if (liveFg > a.ForegroundCurRun) lastUsedTs = now;
+            else if (lastFg > 0) lastUsedTs = lastFg;
+            else lastUsedTs = a.LastUsed;
 
             if (byId.TryGetValue(a.AppId, out var item))
             {
@@ -778,6 +813,52 @@ public sealed partial class MainViewModel : ObservableObject
     {
         _repo.SetSetting("detail_foreground_only", value ? "1" : "0");
         RefreshDetail();
+    }
+
+    partial void OnWhitelistTodayOnlyChanged(bool value)
+    {
+        _repo.SetSetting("whitelist_today_only", value ? "1" : "0");
+        RefreshWhitelist();
+    }
+
+    partial void OnHkWinChanged(bool value) => ApplyHotKey();
+    partial void OnHkCtrlChanged(bool value) => ApplyHotKey();
+    partial void OnHkAltChanged(bool value) => ApplyHotKey();
+    partial void OnHkShiftChanged(bool value) => ApplyHotKey();
+    partial void OnHkKeyChanged(HotKeyKeyOption? value) => ApplyHotKey();
+
+    /// <summary>根据当前勾选/选键重新注册全局热键并持久化。</summary>
+    private void ApplyHotKey()
+    {
+        uint mods = 0;
+        if (HkWin) mods |= HotKeyController.ModWin;
+        if (HkCtrl) mods |= HotKeyController.ModCtrl;
+        if (HkAlt) mods |= HotKeyController.ModAlt;
+        if (HkShift) mods |= HotKeyController.ModShift;
+        var vk = HkKey?.Vk ?? 0;
+        _hotKeys.Set(mods, vk);
+        HotKeyPreview = FormatHotKey(mods, vk);
+    }
+
+    private string FormatHotKey(uint mods, uint vk)
+    {
+        if (vk == 0) return "已禁用";
+        var parts = new List<string>();
+        if ((mods & HotKeyController.ModWin) != 0) parts.Add("Win");
+        if ((mods & HotKeyController.ModCtrl) != 0) parts.Add("Ctrl");
+        if ((mods & HotKeyController.ModAlt) != 0) parts.Add("Alt");
+        if ((mods & HotKeyController.ModShift) != 0) parts.Add("Shift");
+        parts.Add(HotKeyKeys.FirstOrDefault(k => k.Vk == vk)?.Label ?? $"0x{vk:X2}");
+        return string.Join(" + ", parts);
+    }
+
+    private static List<HotKeyKeyOption> BuildHotKeyKeys()
+    {
+        var list = new List<HotKeyKeyOption> { new("(无 / 禁用)", 0), new("` ~", 0xC0), new("空格", 0x20) };
+        for (char ch = 'A'; ch <= 'Z'; ch++) list.Add(new(ch.ToString(), ch));
+        for (char d = '0'; d <= '9'; d++) list.Add(new(d.ToString(), d));
+        for (int f = 1; f <= 12; f++) list.Add(new($"F{f}", (uint)(0x70 + f - 1)));
+        return list;
     }
 
     [RelayCommand]

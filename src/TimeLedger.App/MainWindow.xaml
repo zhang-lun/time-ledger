@@ -355,8 +355,42 @@
 
         <!-- 左侧导航 -->
         <DockPanel Grid.Column="0" Background="#0F172A">
-            <TextBlock DockPanel.Dock="Top" Text="Time Ledger" Foreground="White"
-                       FontSize="16" FontWeight="Bold" Margin="20,22,20,18" />
+            <DockPanel DockPanel.Dock="Top" Margin="16,20,16,16" LastChildFill="False">
+                <Grid DockPanel.Dock="Left" VerticalAlignment="Center">
+                    <Button x:Name="HelpBtn" Click="HelpButton_Click" Cursor="Hand"
+                            ToolTip="点击查看编译版本">
+                        <Button.Template>
+                            <ControlTemplate TargetType="Button">
+                                <Border x:Name="Bd" Width="22" Height="22" CornerRadius="11" Background="#334155">
+                                    <TextBlock Text="?" Foreground="#CBD5E1" FontSize="13" FontWeight="Bold"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </Border>
+                                <ControlTemplate.Triggers>
+                                    <Trigger Property="IsMouseOver" Value="True">
+                                        <Setter TargetName="Bd" Property="Background" Value="#2563EB" />
+                                    </Trigger>
+                                </ControlTemplate.Triggers>
+                            </ControlTemplate>
+                        </Button.Template>
+                    </Button>
+                    <Popup x:Name="VersionPopup" PlacementTarget="{Binding ElementName=HelpBtn}" Placement="Bottom"
+                           StaysOpen="False" AllowsTransparency="True" PopupAnimation="Fade"
+                           HorizontalOffset="-4" VerticalOffset="8" Closed="VersionPopup_Closed">
+                        <Border Background="#F3F4F6" BorderBrush="#D1D5DB" BorderThickness="1" CornerRadius="8"
+                                Padding="14,10" Margin="8">
+                            <Border.Effect>
+                                <DropShadowEffect BlurRadius="12" ShadowDepth="1" Opacity="0.3" Color="#000000" />
+                            </Border.Effect>
+                            <StackPanel>
+                                <TextBlock Text="编译版本" Foreground="#6B7280" FontSize="11" Margin="0,0,0,3" />
+                                <TextBlock x:Name="VersionText" Text="—" Foreground="#111827" FontSize="14" FontWeight="SemiBold" />
+                            </StackPanel>
+                        </Border>
+                    </Popup>
+                </Grid>
+                <TextBlock Text="Time Ledger" Foreground="White" FontSize="16" FontWeight="Bold"
+                           VerticalAlignment="Center" Margin="10,0,0,0" />
+            </DockPanel>
 
             <!-- 底部:启动器(点击直接选择程序并统计) -->
             <Button DockPanel.Dock="Bottom" Style="{StaticResource LauncherButton}"
@@ -474,6 +508,9 @@
                                 </EventTrigger>
                             </Button.Triggers>
                         </Button>
+                        <CheckBox DockPanel.Dock="Right" Content="只显示今日" IsChecked="{Binding WhitelistTodayOnly}"
+                                  Style="{StaticResource ToggleSwitch}" VerticalAlignment="Center" Margin="0,0,16,0"
+                                  ToolTip="只显示今天有前台使用的应用" />
                         <TextBlock Text="关注" Style="{StaticResource PageTitle}" />
                     </DockPanel>
                         <DataGrid x:Name="WhitelistGrid" ItemsSource="{Binding WhitelistRows}" Tag="{Binding}"
@@ -756,6 +793,21 @@
                         <CheckBox Content="点击关闭按钮时最小化到托盘(取消则直接退出)"
                                   IsChecked="{Binding CloseToTray}"
                                   Foreground="#374151" Margin="0,0,0,4" Cursor="Hand" />
+
+                        <TextBlock Text="显示 / 隐藏 全局快捷键" FontWeight="SemiBold" Foreground="#374151" Margin="0,18,0,8" />
+                        <StackPanel Orientation="Horizontal">
+                            <CheckBox Content="Win" IsChecked="{Binding HkWin}" Margin="0,0,12,0" Foreground="#374151" Cursor="Hand" VerticalAlignment="Center" />
+                            <CheckBox Content="Ctrl" IsChecked="{Binding HkCtrl}" Margin="0,0,12,0" Foreground="#374151" Cursor="Hand" VerticalAlignment="Center" />
+                            <CheckBox Content="Alt" IsChecked="{Binding HkAlt}" Margin="0,0,12,0" Foreground="#374151" Cursor="Hand" VerticalAlignment="Center" />
+                            <CheckBox Content="Shift" IsChecked="{Binding HkShift}" Margin="0,0,16,0" Foreground="#374151" Cursor="Hand" VerticalAlignment="Center" />
+                            <TextBlock Text="+" VerticalAlignment="Center" Foreground="#374151" Margin="0,0,8,0" />
+                            <ComboBox ItemsSource="{Binding HotKeyKeys}" SelectedItem="{Binding HkKey}"
+                                      DisplayMemberPath="Label" Width="120" VerticalAlignment="Center" />
+                        </StackPanel>
+                        <TextBlock Margin="0,6,0,0" Foreground="#6B7280" TextWrapping="Wrap">
+                            <Run Text="当前快捷键:" /><Run Text="{Binding HotKeyPreview}" FontWeight="SemiBold" Foreground="#2563EB" />
+                            <Run Text="  (全局生效,按下即显示/隐藏窗口;选「(无 / 禁用)」可关闭)" />
+                        </TextBlock>
 
                         <TextBlock Text="离开检测" FontWeight="SemiBold" Foreground="#374151" Margin="0,18,0,8" />
                         <StackPanel Orientation="Horizontal">

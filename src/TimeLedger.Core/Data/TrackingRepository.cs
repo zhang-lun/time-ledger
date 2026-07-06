@@ -151,22 +151,52 @@ public sealed class TrackingRepository
 
     /// <summary>
     /// 关注应用在 [fromTs, toTs) 窗口内的前台秒数(按 app 汇总)。
-    /// 段不跨本地零点,按 start_ts 落入窗口即归该日;fg_seconds 为该段全部前台秒。用于「今日前台」列。
+    /// 用「与窗口的时间重叠比例」折算 fg,而非按 start_ts 归日——这样即使某个段跨越了本地零点
+    /// (历史数据或异常情况),落入今天的部分也能被正确计入,不会出现「跨天后今日为 0」。
+    /// 正常情况下段不跨零点(overlap=整段),折算即等于全部 fg,精确。
     /// </summary>
     public IReadOnlyDictionary<long, long> GetForegroundByAppInRange(long fromTs, long toTs)
     {
         using var conn = _db.OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            SELECT e.app_id, COALESCE(SUM(s.fg_seconds), 0)
+            SELECT e.app_id,
+                   CAST(ROUND(COALESCE(SUM(
+                       s.fg_seconds * 1.0
+                       * (MIN(s.end_ts, $to) - MAX(s.start_ts, $from))
+                       / (s.end_ts - s.start_ts)
+                   ), 0)) AS INTEGER)
             FROM   usage_segment s
             JOIN   executable e ON e.id = s.executable_id
             JOIN   app a        ON a.id = e.app_id
-            WHERE  a.track_mode = 'ALWAYS' AND s.start_ts >= $from AND s.start_ts < $to
+            WHERE  a.track_mode = 'ALWAYS'
+              AND  s.start_ts < $to AND s.end_ts > $from AND s.end_ts > s.start_ts
             GROUP  BY e.app_id;
             """;
         cmd.Parameters.AddWithValue("$from", fromTs);
         cmd.Parameters.AddWithValue("$to", toTs);
+        var map = new Dictionary<long, long>();
+        using var r = cmd.ExecuteReader();
+        while (r.Read()) map[r.GetInt64(0)] = r.GetInt64(1);
+        return map;
+    }
+
+    /// <summary>
+    /// 关注应用最后一次「前台」活动时间(前台段 end_ts 的最大值),用于「最近使用」列。
+    /// 只看前台:后台常驻(缩到托盘)不算「使用」,避免长期运行的应用被误显示为「刚刚」或错误的打开时刻。
+    /// </summary>
+    public IReadOnlyDictionary<long, long> GetLastForegroundByApp()
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT e.app_id, COALESCE(MAX(s.end_ts), 0)
+            FROM   usage_segment s
+            JOIN   executable e ON e.id = s.executable_id
+            JOIN   app a        ON a.id = e.app_id
+            WHERE  a.track_mode = 'ALWAYS' AND s.fg_seconds > 0
+            GROUP  BY e.app_id;
+            """;
         var map = new Dictionary<long, long>();
         using var r = cmd.ExecuteReader();
         while (r.Read()) map[r.GetInt64(0)] = r.GetInt64(1);
