@@ -49,3 +49,47 @@ public sealed class FractionToPixelConverter : IMultiValueConverter
         => throw new NotSupportedException();
 }
 
+/// <summary>比较两个绑定值是否相等,返回 bool(用于 DataTrigger 高亮)。</summary>
+public sealed class MultiEqualsConverter : IMultiValueConverter
+{
+    public object Convert(object[] values, Type targetType, object parameter, CultureInfo culture)
+        => values.Length >= 2 && string.Equals(values[0] as string, values[1] as string, StringComparison.Ordinal);
+
+    public object[] ConvertBack(object value, Type[] targetTypes, object parameter, CultureInfo culture)
+        => throw new NotSupportedException();
+}
+
+/// <summary>
+/// 侧栏导航项外观:比较 [当前导航键, 本项导航键],相等即"选中"。
+/// ConverterParameter 决定返回什么:bg=背景刷,fg=前景刷,weight=字重。
+/// </summary>
+public sealed class NavSelectedConverter : IMultiValueConverter
+{
+    private static readonly System.Windows.Media.Brush SelBg = Freeze("#2563EB");
+    private static readonly System.Windows.Media.Brush SelFg = System.Windows.Media.Brushes.White;
+    private static readonly System.Windows.Media.Brush NormalFg = Freeze("#CBD5E1");
+
+    private static System.Windows.Media.Brush Freeze(string hex)
+    {
+        var b = new System.Windows.Media.SolidColorBrush(
+            (System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString(hex));
+        b.Freeze();
+        return b;
+    }
+
+    public object Convert(object[] values, Type targetType, object parameter, CultureInfo culture)
+    {
+        var selected = values.Length >= 2
+            && string.Equals(values[0] as string, values[1] as string, StringComparison.Ordinal);
+        return (parameter as string) switch
+        {
+            "fg" => selected ? SelFg : NormalFg,
+            "weight" => selected ? FontWeights.SemiBold : FontWeights.Normal,
+            _ => selected ? SelBg : System.Windows.Media.Brushes.Transparent,
+        };
+    }
+
+    public object[] ConvertBack(object value, Type[] targetTypes, object parameter, CultureInfo culture)
+        => throw new NotSupportedException();
+}
+

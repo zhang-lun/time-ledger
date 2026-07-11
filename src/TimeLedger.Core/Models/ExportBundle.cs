@@ -21,6 +21,12 @@ public sealed class ExportBundle
     public List<ExportExecutable> Executables { get; set; } = new();
 
     public List<ExportSegment> Segments { get; set; } = new();
+
+    /// <summary>自定义分组(按名字跨机对齐)。</summary>
+    public List<ExportGroup> Groups { get; set; } = new();
+
+    /// <summary>分组成员关系(引用 <see cref="ExportGroup.Id"/> 与 <see cref="ExportApp.Id"/>,导入端重映射)。</summary>
+    public List<ExportGroupMember> GroupMembers { get; set; } = new();
 }
 
 /// <summary>导出的逻辑应用。<see cref="Id"/> 为文件内引用键,导入端重映射到本机自增 id。</summary>
@@ -72,3 +78,24 @@ public sealed record ImportResult(
     int NewApps,
     int NewExecutables,
     int MatchedExecutables);
+
+/// <summary>导出的分组。<see cref="Id"/> 为文件内引用键;导入端按 <see cref="Name"/> 对齐(不存在则新建)。
+/// <see cref="ParentName"/> 为父分组名(顶层为空),导入端据此重建两级层级。</summary>
+public sealed class ExportGroup
+{
+    public long Id { get; set; }
+    public string Name { get; set; } = string.Empty;
+    public string? Color { get; set; }
+    public int SortOrder { get; set; }
+    public string? ParentName { get; set; }
+
+    /// <summary>分组自定义图标 PNG(可空)。随导出携带,换机后仍能显示。</summary>
+    public byte[]? IconPng { get; set; }
+}
+
+/// <summary>导出的分组成员关系(文件内引用键)。</summary>
+public sealed class ExportGroupMember
+{
+    public long GroupId { get; set; }
+    public long AppId { get; set; }
+}

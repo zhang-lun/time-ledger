@@ -224,6 +224,62 @@ public partial class MainWindow : Window
         BuildAttachmentsSubmenu(menu, row, vm);
     }
 
+    /// <summary>悬停「所属分组」时构建勾选子菜单:列出全部分组(含子分组,缩进显示),勾选态=该应用是否在该组;末尾「新建分组并加入…」。</summary>
+    private void GroupsMenu_SubmenuOpened(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.MenuItem menu || DataContext is not MainViewModel vm) return;
+        // 从子菜单向上找到所属 ContextMenu,取其 PlacementTarget 的选中行,兼容关注页(DataGrid)与分组树(Border)。
+        var cm = ItemsControl.ItemsControlFromItemContainer(menu) as ContextMenu
+                 ?? FindParentContextMenu(menu);
+        var row = (cm?.PlacementTarget as DataGrid)?.SelectedItem as WhitelistRowVm
+                  ?? (cm?.PlacementTarget as FrameworkElement)?.DataContext as WhitelistRowVm;
+        if (row is null) { menu.Items.Clear(); return; }
+
+        menu.Items.Clear();
+        var memberOf = new HashSet<long>(vm.GetGroupIdsForApp(row.AppId));
+        var groups = vm.GetAllGroups();
+        var tops = groups.Where(g => g.ParentId is null).ToList();
+        var subsByParent = groups.Where(g => g.ParentId is not null)
+                                 .GroupBy(g => g.ParentId!.Value)
+                                 .ToDictionary(x => x.Key, x => x.ToList());
+
+        void AddGroupItem(Core.Models.AppGroup g, bool isSub)
+        {
+            var item = new System.Windows.Controls.MenuItem
+            {
+                Header = (isSub ? "    └ " : "") + g.Name,
+                IsCheckable = true,
+                IsChecked = memberOf.Contains(g.Id),
+                StaysOpenOnClick = true,
+            };
+            var groupId = g.Id;
+            item.Click += (s, _) =>
+            {
+                var mi = (System.Windows.Controls.MenuItem)s;
+                vm.ToggleAppGroup(row.AppId, groupId, mi.IsChecked);
+            };
+            menu.Items.Add(item);
+        }
+
+        foreach (var top in tops)
+        {
+            AddGroupItem(top, isSub: false);
+            if (subsByParent.TryGetValue(top.Id, out var subs))
+                foreach (var sg in subs) AddGroupItem(sg, isSub: true);
+        }
+
+        if (groups.Count > 0)
+            menu.Items.Add(new Separator());
+        menu.Items.Add(MakeMenuItem("新建分组并加入…", () => vm.CreateGroupWithApp(row.AppId)));
+    }
+
+    private static ContextMenu? FindParentContextMenu(DependencyObject item)
+    {
+        for (var d = item; d is not null; d = LogicalTreeHelper.GetParent(d) ?? VisualTreeHelper.GetParent(d))
+            if (d is ContextMenu cm) return cm;
+        return null;
+    }
+
     private void BuildAttachmentsSubmenu(System.Windows.Controls.MenuItem menu, WhitelistRowVm row, MainViewModel vm)
     {
         menu.Items.Clear();
@@ -263,5 +319,106 @@ public partial class MainWindow : Window
         var mi = new System.Windows.Controls.MenuItem { Header = header };
         mi.Click += (_, _) => action();
         return mi;
+    }
+
+    /// <summary>双击分组树里的应用行:启动该程序;双击分组节点交给 TreeView 默认展开/收起。</summary>
+    private void GroupTree_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+    {
+        if (DataContext is not MainViewModel vm) return;
+        for (var d = e.OriginalSource as DependencyObject; d is not null; d = VisualTreeHelper.GetParent(d))
+        {
+            if (d is FrameworkElement { DataContext: WhitelistRowVm row })
+            {
+                if (vm.LaunchExistingCommand.CanExecute(row))
+                    vm.LaunchExistingCommand.Execute(row);
+                e.Handled = true;
+                return;
+            }
+        }
+    }
+
+    /// <summary>悬停分组「颜色」子菜单时构建色板:每个颜色一个带圆点的项,点击即改该分组的图标配色。</summary>
+    private void GroupColorMenu_SubmenuOpened(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.MenuItem menu || DataContext is not MainViewModel vm) return;
+        if (menu.Tag is not ViewModels.GroupTreeNodeVm { IsRealGroup: true } node) { menu.Items.Clear(); return; }
+
+        menu.Items.Clear();
+        foreach (var (name, hex) in vm.GroupColorChoices)
+        {
+            var brush = (System.Windows.Media.Brush)new System.Windows.Media.BrushConverter().ConvertFromString(hex)!;
+            var item = new System.Windows.Controls.MenuItem
+            {
+                Header = name,
+                Icon = new System.Windows.Shapes.Ellipse { Width = 12, Height = 12, Fill = brush },
+            };
+            var groupId = node.Id;
+            var colorHex = hex;
+            item.Click += (_, _) => vm.SetGroupColorFor(groupId, colorHex);
+            menu.Items.Add(item);
+        }
+    }
+
+    /// <summary>悬停分组「设置图标」子菜单:用组内应用图标 / 选择图标文件 / 恢复默认。</summary>
+    private void GroupIconMenu_SubmenuOpened(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.MenuItem menu || DataContext is not MainViewModel vm) return;
+        if (menu.Tag is not ViewModels.GroupTreeNodeVm { IsRealGroup: true } node) { menu.Items.Clear(); return; }
+        var groupId = node.Id;
+
+        menu.Items.Clear();
+
+        // 用组内应用图标(直接成员)。
+        var members = vm.GetGroupMemberApps(groupId);
+        if (members.Count > 0)
+        {
+            var useApp = new System.Windows.Controls.MenuItem { Header = "用应用图标" };
+            foreach (var (appId, displayName) in members)
+            {
+                var mi = new System.Windows.Controls.MenuItem { Header = displayName };
+                var aId = appId;
+                mi.Click += (_, _) => vm.SetGroupIconFromApp(groupId, aId);
+                useApp.Items.Add(mi);
+            }
+            menu.Items.Add(useApp);
+        }
+
+        menu.Items.Add(MakeMenuItem("选择图标文件…", () => vm.SetGroupIconFromFile(groupId)));
+        if (node.HasCustomIcon)
+        {
+            menu.Items.Add(new Separator());
+            menu.Items.Add(MakeMenuItem("恢复默认图标", () => vm.ClearGroupIcon(groupId)));
+        }
+    }
+
+    // ===== 分组节点上下拖动排序 =====
+    private System.Windows.Point _groupNodeDragStart;
+    private ViewModels.GroupTreeNodeVm? _groupNodeDragItem;
+
+    private void GroupNode_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        _groupNodeDragStart = e.GetPosition(null);
+        _groupNodeDragItem = (sender as FrameworkElement)?.DataContext as ViewModels.GroupTreeNodeVm;
+    }
+
+    private void GroupNode_PreviewMouseMove(object sender, System.Windows.Input.MouseEventArgs e)
+    {
+        // 仅真实分组可拖动;未分组伪节点不参与。
+        if (e.LeftButton != MouseButtonState.Pressed || _groupNodeDragItem is not { IsRealGroup: true }) return;
+        var pos = e.GetPosition(null);
+        if (Math.Abs(pos.X - _groupNodeDragStart.X) < SystemParameters.MinimumHorizontalDragDistance &&
+            Math.Abs(pos.Y - _groupNodeDragStart.Y) < SystemParameters.MinimumVerticalDragDistance)
+            return;
+        if (sender is FrameworkElement fe)
+            DragDrop.DoDragDrop(fe, _groupNodeDragItem, System.Windows.DragDropEffects.Move);
+    }
+
+    private void GroupNode_Drop(object sender, System.Windows.DragEventArgs e)
+    {
+        if (DataContext is not MainViewModel vm) return;
+        if (e.Data.GetData(typeof(ViewModels.GroupTreeNodeVm)) is not ViewModels.GroupTreeNodeVm { IsRealGroup: true } dragged) return;
+        if ((sender as FrameworkElement)?.DataContext is not ViewModels.GroupTreeNodeVm { IsRealGroup: true } target) return;
+        vm.ReorderGroup(dragged.Id, target.Id);
+        e.Handled = true;
     }
 }

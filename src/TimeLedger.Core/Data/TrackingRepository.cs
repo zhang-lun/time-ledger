@@ -150,7 +150,223 @@ public sealed class TrackingRepository
     }
 
     /// <summary>
-    /// 关注应用在 [fromTs, toTs) 窗口内的前台秒数(按 app 汇总)。
+    /// 分组浏览用的应用行(与关注行同口径)。忽略(NEVER)应用一律排除。
+    /// filter:null=所有应用;ungrouped=未加入任何分组的应用;否则为某分组的成员。
+    /// </summary>
+    public IReadOnlyList<(long AppId, string DisplayName, long ForegroundExclRun, long TotalExclRun, long ForegroundCurRun, long TotalCurRun, string? ExePath, long LastUsed)> GetGroupAppRows(long? groupId, bool ungrouped, long runStart)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        // 仅「关注」(ALWAYS)应用进入分组浏览;未加入关注的一律不显示。
+        var where = "a.track_mode = 'ALWAYS'";
+        if (ungrouped)
+            where += " AND NOT EXISTS (SELECT 1 FROM app_group_member m WHERE m.app_id = a.id)";
+        else if (groupId is not null)
+            where += " AND EXISTS (SELECT 1 FROM app_group_member m WHERE m.app_id = a.id AND m.group_id = $gid)";
+
+        cmd.CommandText = $"""
+            SELECT a.id, a.display_name,
+                   COALESCE(SUM(CASE WHEN u.run_start <> $run THEN u.foreground_seconds ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN u.run_start <> $run THEN u.foreground_seconds + u.background_seconds ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN u.run_start =  $run THEN u.foreground_seconds ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN u.run_start =  $run THEN u.foreground_seconds + u.background_seconds ELSE 0 END), 0),
+                   MAX(e.exe_path),
+                   COALESCE(MAX(u.updated_at), 0)
+            FROM   app a
+            LEFT JOIN executable e ON e.app_id = a.id
+            LEFT JOIN usage_stat u ON u.executable_id = e.id
+            WHERE  {where}
+            GROUP  BY a.id;
+            """;
+        cmd.Parameters.AddWithValue("$run", runStart);
+        if (groupId is not null) cmd.Parameters.AddWithValue("$gid", groupId.Value);
+        var list = new List<(long, string, long, long, long, long, string?, long)>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            list.Add((reader.GetInt64(0), reader.GetString(1), reader.GetInt64(2), reader.GetInt64(3),
+                reader.GetInt64(4), reader.GetInt64(5),
+                reader.IsDBNull(6) ? null : reader.GetString(6), reader.GetInt64(7)));
+        return list;
+    }
+
+    // ===== 分组(app_group / app_group_member) =====
+
+    /// <summary>取全部分组,按 sort_order 排序;MemberCount 仅计入「关注」应用(直接成员,不含子分组)。</summary>
+    public IReadOnlyList<AppGroup> GetGroups()
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT g.id, g.name, g.color, g.sort_order, g.parent_id, g.icon_png,
+                   (SELECT COUNT(*) FROM app_group_member m
+                    JOIN app a ON a.id = m.app_id
+                    WHERE m.group_id = g.id AND a.track_mode = 'ALWAYS')
+            FROM   app_group g
+            ORDER  BY g.sort_order, g.id;
+            """;
+        var list = new List<AppGroup>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            list.Add(new AppGroup(
+                reader.GetInt64(0), reader.GetString(1),
+                reader.IsDBNull(2) ? null : reader.GetString(2),
+                reader.GetInt32(3),
+                reader.IsDBNull(4) ? null : reader.GetInt64(4),
+                reader.GetInt32(6),
+                reader.IsDBNull(5) ? null : (byte[])reader.GetValue(5)));
+        return list;
+    }
+
+    /// <summary>设置分组自定义图标 PNG(null 清除,回退文件夹图标)。</summary>
+    public void SetGroupIcon(long groupId, byte[]? png)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE app_group SET icon_png = $png WHERE id = $id;";
+        cmd.Parameters.AddWithValue("$png", (object?)png ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$id", groupId);
+        cmd.ExecuteNonQuery();
+    }
+
+    /// <summary>新建分组,返回新 id。sort_order 取当前最大值 +1(排到末尾)。parentId 为空则顶层分组。</summary>
+    public long CreateGroup(string name, string? color = null, long? parentId = null)
+    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO app_group(name, color, sort_order, parent_id, created_at)
+            VALUES($name, $color, COALESCE((SELECT MAX(sort_order) FROM app_group), 0) + 1, $parent, $now);
+            SELECT last_insert_rowid();
+            """;
+        cmd.Parameters.AddWithValue("$name", name);
+        cmd.Parameters.AddWithValue("$color", (object?)color ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$parent", (object?)parentId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$now", now);
+        return (long)cmd.ExecuteScalar()!;
+    }
+
+    /// <summary>设置分组的父分组(null=提升为顶层)。仅支持两级:调用方需保证 parent 自身为顶层。</summary>
+    public void SetGroupParent(long groupId, long? parentId)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE app_group SET parent_id = $p WHERE id = $id;";
+        cmd.Parameters.AddWithValue("$p", (object?)parentId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$id", groupId);
+        cmd.ExecuteNonQuery();
+    }
+
+    public void RenameGroup(long groupId, string name)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE app_group SET name = $name WHERE id = $id;";
+        cmd.Parameters.AddWithValue("$name", name);
+        cmd.Parameters.AddWithValue("$id", groupId);
+        cmd.ExecuteNonQuery();
+    }
+
+    public void SetGroupColor(long groupId, string? color)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE app_group SET color = $color WHERE id = $id;";
+        cmd.Parameters.AddWithValue("$color", (object?)color ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$id", groupId);
+        cmd.ExecuteNonQuery();
+    }
+
+    /// <summary>删除分组:其子分组提升为顶层,删除本组成员关联(成员按需回落「未分组」),再删分组本身。</summary>
+    public void DeleteGroup(long groupId)
+    {
+        using var conn = _db.OpenConnection();
+        using var tx = conn.BeginTransaction();
+        // 子分组提升为顶层,避免悬挂引用。
+        using (var promote = conn.CreateCommand())
+        {
+            promote.Transaction = tx;
+            promote.CommandText = "UPDATE app_group SET parent_id = NULL WHERE parent_id = $id;";
+            promote.Parameters.AddWithValue("$id", groupId);
+            promote.ExecuteNonQuery();
+        }
+        using (var del = conn.CreateCommand())
+        {
+            del.Transaction = tx;
+            del.CommandText = "DELETE FROM app_group_member WHERE group_id = $id;";
+            del.Parameters.AddWithValue("$id", groupId);
+            del.ExecuteNonQuery();
+        }
+        using (var del2 = conn.CreateCommand())
+        {
+            del2.Transaction = tx;
+            del2.CommandText = "DELETE FROM app_group WHERE id = $id;";
+            del2.Parameters.AddWithValue("$id", groupId);
+            del2.ExecuteNonQuery();
+        }
+        tx.Commit();
+    }
+
+    /// <summary>按给定顺序写回各分组的 sort_order。</summary>
+    public void SetGroupOrder(IReadOnlyList<long> orderedIds)
+    {
+        using var conn = _db.OpenConnection();
+        using var tx = conn.BeginTransaction();
+        for (int i = 0; i < orderedIds.Count; i++)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = "UPDATE app_group SET sort_order = $o WHERE id = $id;";
+            cmd.Parameters.AddWithValue("$o", i);
+            cmd.Parameters.AddWithValue("$id", orderedIds[i]);
+            cmd.ExecuteNonQuery();
+        }
+        tx.Commit();
+    }
+
+    public void AddAppToGroup(long appId, long groupId)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "INSERT OR IGNORE INTO app_group_member(group_id, app_id) VALUES($g, $a);";
+        cmd.Parameters.AddWithValue("$g", groupId);
+        cmd.Parameters.AddWithValue("$a", appId);
+        cmd.ExecuteNonQuery();
+    }
+
+    public void RemoveAppFromGroup(long appId, long groupId)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "DELETE FROM app_group_member WHERE group_id = $g AND app_id = $a;";
+        cmd.Parameters.AddWithValue("$g", groupId);
+        cmd.Parameters.AddWithValue("$a", appId);
+        cmd.ExecuteNonQuery();
+    }
+
+    /// <summary>把某应用从所有分组中移除(忽略应用时调用,使其退出分组浏览)。</summary>
+    public void RemoveAppFromAllGroups(long appId)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "DELETE FROM app_group_member WHERE app_id = $a;";
+        cmd.Parameters.AddWithValue("$a", appId);
+        cmd.ExecuteNonQuery();
+    }
+
+    /// <summary>取某应用所属的分组 id 列表(右键勾选态用)。</summary>
+    public IReadOnlyList<long> GetGroupIdsForApp(long appId)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT group_id FROM app_group_member WHERE app_id = $a;";
+        cmd.Parameters.AddWithValue("$a", appId);
+        var list = new List<long>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read()) list.Add(reader.GetInt64(0));
+        return list;
+    }
+
     /// 用「与窗口的时间重叠比例」折算 fg,而非按 start_ts 归日——这样即使某个段跨越了本地零点
     /// (历史数据或异常情况),落入今天的部分也能被正确计入,不会出现「跨天后今日为 0」。
     /// 正常情况下段不跨零点(overlap=整段),折算即等于全部 fg,精确。
@@ -739,6 +955,34 @@ public sealed class TrackingRepository
         cmd.ExecuteNonQuery();
     }
 
+    /// <summary>读取某应用任一已缓存图标 PNG(跨其全部 executable);无则返回 null。
+    /// 按 app 取图使分组/列表即便 exe 路径失效或为空也能显示图标。</summary>
+    public byte[]? GetIconByAppId(long appId)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT icon_png FROM executable WHERE app_id = $a AND icon_png IS NOT NULL LIMIT 1;";
+        cmd.Parameters.AddWithValue("$a", appId);
+        var res = cmd.ExecuteScalar();
+        return res is byte[] bytes ? bytes : null;
+    }
+
+    /// <summary>把提取到的图标 PNG 缓存到该应用的代表性 executable(最小 id)且尚无图标的行(幂等)。</summary>
+    public void SaveIconByAppId(long appId, byte[] png)
+    {
+        if (png.Length == 0) return;
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            UPDATE executable SET icon_png = $png
+            WHERE id = (SELECT MIN(id) FROM executable WHERE app_id = $a)
+              AND icon_png IS NULL;
+            """;
+        cmd.Parameters.AddWithValue("$png", png);
+        cmd.Parameters.AddWithValue("$a", appId);
+        cmd.ExecuteNonQuery();
+    }
+
     /// <summary>
     /// 导出全部数据为一个自描述数据包(见 docs/DESIGN.md §12.6)。
     /// app/executable 用其本机 id 作为文件内引用键,segment 携带全局 uuid;导入端据此重映射。
@@ -747,7 +991,7 @@ public sealed class TrackingRepository
     {
         var bundle = new ExportBundle
         {
-            Schema = 1,
+            Schema = 2,
             ExportedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
             SourceDevice = GetSetting("device_id") ?? string.Empty,
         };
@@ -814,6 +1058,39 @@ public sealed class TrackingRepository
                 });
         }
 
+        using (var cmd = conn.CreateCommand())
+        {
+            // 导出携带父分组名(顶层为空),供导入端按名字重建两级层级。
+            cmd.CommandText = """
+                SELECT g.id, g.name, g.color, g.sort_order, p.name, g.icon_png
+                FROM   app_group g
+                LEFT JOIN app_group p ON p.id = g.parent_id;
+                """;
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+                bundle.Groups.Add(new ExportGroup
+                {
+                    Id = r.GetInt64(0),
+                    Name = r.GetString(1),
+                    Color = r.IsDBNull(2) ? null : r.GetString(2),
+                    SortOrder = r.GetInt32(3),
+                    ParentName = r.IsDBNull(4) ? null : r.GetString(4),
+                    IconPng = r.IsDBNull(5) ? null : (byte[])r.GetValue(5),
+                });
+        }
+
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT group_id, app_id FROM app_group_member;";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+                bundle.GroupMembers.Add(new ExportGroupMember
+                {
+                    GroupId = r.GetInt64(0),
+                    AppId = r.GetInt64(1),
+                });
+        }
+
         return bundle;
     }
 
@@ -842,12 +1119,14 @@ public sealed class TrackingRepository
             using (var find = conn.CreateCommand())
             {
                 find.Transaction = tx;
-                find.CommandText = "SELECT id FROM executable WHERE fingerprint = $fp LIMIT 1;";
+                find.CommandText = "SELECT id, app_id FROM executable WHERE fingerprint = $fp LIMIT 1;";
                 find.Parameters.AddWithValue("$fp", fp);
-                var res = find.ExecuteScalar();
-                if (res is not null and not DBNull)
+                using var fr = find.ExecuteReader();
+                if (fr.Read())
                 {
-                    exeIdMap[e.Id] = (long)res;     // 路径完全相同 → 复用本机应用
+                    exeIdMap[e.Id] = fr.GetInt64(0);     // 路径完全相同 → 复用本机应用
+                    // 记录 数据包 app id → 本机 app id,供分组成员对齐(命中项也要能归组)。
+                    appIdMap[e.AppId] = fr.GetInt64(1);
                     matchedExes++;
                     continue;
                 }
@@ -899,6 +1178,75 @@ public sealed class TrackingRepository
             ins.Parameters.AddWithValue("$dev", s.DeviceId ?? string.Empty);
             ins.Parameters.AddWithValue("$syn", s.Synthetic ? 1 : 0);
             if (ins.ExecuteNonQuery() > 0) newSegs++; else skipSegs++;
+        }
+
+        // 分组:按名字对齐本机分组(不存在则新建),再把成员挂上(忽略应用不会被挂——其在源端已不在成员表)。
+        if (bundle.Groups.Count > 0)
+        {
+            // 数据包 group id -> 本机 group id。
+            var groupIdMap = new Dictionary<long, long>();
+            foreach (var g in bundle.Groups)
+            {
+                if (string.IsNullOrWhiteSpace(g.Name)) continue;
+                long localGroupId;
+                using (var find = conn.CreateCommand())
+                {
+                    find.Transaction = tx;
+                    find.CommandText = "SELECT id FROM app_group WHERE name = $n LIMIT 1;";
+                    find.Parameters.AddWithValue("$n", g.Name);
+                    var res = find.ExecuteScalar();
+                    if (res is not null and not DBNull)
+                        localGroupId = (long)res;
+                    else
+                    {
+                        using var ins = conn.CreateCommand();
+                        ins.Transaction = tx;
+                        ins.CommandText = """
+                            INSERT INTO app_group(name, color, sort_order, icon_png, created_at)
+                            VALUES($n, $c, COALESCE((SELECT MAX(sort_order) FROM app_group), 0) + 1, $icon, $now);
+                            SELECT last_insert_rowid();
+                            """;
+                        ins.Parameters.AddWithValue("$n", g.Name);
+                        ins.Parameters.AddWithValue("$c", (object?)g.Color ?? DBNull.Value);
+                        ins.Parameters.AddWithValue("$icon", (object?)g.IconPng ?? DBNull.Value);
+                        ins.Parameters.AddWithValue("$now", now);
+                        localGroupId = (long)ins.ExecuteScalar()!;
+                    }
+                }
+                groupIdMap[g.Id] = localGroupId;
+            }
+
+            // 重建两级层级:按父分组名把子分组挂到本机对应父分组下(仅处理导入时新建/存在的顶层名)。
+            var localIdByName = new Dictionary<string, long>();
+            foreach (var g in bundle.Groups)
+                if (!string.IsNullOrWhiteSpace(g.Name) && groupIdMap.TryGetValue(g.Id, out var lid))
+                    localIdByName[g.Name] = lid;
+            foreach (var g in bundle.Groups)
+            {
+                if (string.IsNullOrWhiteSpace(g.ParentName)) continue;
+                if (!groupIdMap.TryGetValue(g.Id, out var childLocal)) continue;
+                if (!localIdByName.TryGetValue(g.ParentName, out var parentLocal)) continue;
+                if (childLocal == parentLocal) continue;
+                using var upd = conn.CreateCommand();
+                upd.Transaction = tx;
+                // 仅当本机该子分组尚无父时才设置,避免覆盖用户已有层级。
+                upd.CommandText = "UPDATE app_group SET parent_id = $p WHERE id = $c AND parent_id IS NULL;";
+                upd.Parameters.AddWithValue("$p", parentLocal);
+                upd.Parameters.AddWithValue("$c", childLocal);
+                upd.ExecuteNonQuery();
+            }
+
+            foreach (var m in bundle.GroupMembers)
+            {
+                if (!groupIdMap.TryGetValue(m.GroupId, out var localGroupId)) continue;
+                if (!appIdMap.TryGetValue(m.AppId, out var localAppId)) continue;  // 应用未导入(无 exe)则跳过
+                using var ins = conn.CreateCommand();
+                ins.Transaction = tx;
+                ins.CommandText = "INSERT OR IGNORE INTO app_group_member(group_id, app_id) VALUES($g, $a);";
+                ins.Parameters.AddWithValue("$g", localGroupId);
+                ins.Parameters.AddWithValue("$a", localAppId);
+                ins.ExecuteNonQuery();
+            }
         }
 
         tx.Commit();

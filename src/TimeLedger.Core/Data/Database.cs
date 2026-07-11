@@ -158,6 +158,46 @@ public sealed class Database
             cmd.CommandText = "ALTER TABLE app_attachment ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;";
             cmd.ExecuteNonQuery();
         }
+
+        // v10:分组二级化——为旧库的 app_group 补 parent_id 列(顶层为空,子分组指向父)。
+        if (!ColumnExists(conn, "app_group", "parent_id"))
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "ALTER TABLE app_group ADD COLUMN parent_id INTEGER;";
+            cmd.ExecuteNonQuery();
+        }
+
+        // v11:分组自定义图标(PNG),为旧库补 icon_png 列。空则回退到文件夹图标。
+        if (!ColumnExists(conn, "app_group", "icon_png"))
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "ALTER TABLE app_group ADD COLUMN icon_png BLOB;";
+            cmd.ExecuteNonQuery();
+        }
+
+        // v9:预置默认分组(游戏 / 办公),仅在本版本首次运行时执行一次(seeded_default_groups 守卫)。
+        // 按名字去重:已存在同名分组则跳过,既给新用户预置,也不破坏老用户已建的自定义分组。
+        if (GetSetting(conn, "seeded_default_groups") is null)
+        {
+            var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var defaults = new[] { ("游戏", "#DB2777"), ("办公", "#2563EB") };
+            var order = 0;
+            foreach (var (name, color) in defaults)
+            {
+                using var ins = conn.CreateCommand();
+                ins.CommandText = """
+                    INSERT INTO app_group(name, color, sort_order, created_at)
+                    SELECT $n, $c, $o, $t
+                    WHERE NOT EXISTS (SELECT 1 FROM app_group WHERE name = $n);
+                    """;
+                ins.Parameters.AddWithValue("$n", name);
+                ins.Parameters.AddWithValue("$c", color);
+                ins.Parameters.AddWithValue("$o", order++);
+                ins.Parameters.AddWithValue("$t", now);
+                ins.ExecuteNonQuery();
+            }
+            SetSetting(conn, "seeded_default_groups", "1");
+        }
     }
 
     /// <summary>返回 sqlite_master 中某对象的类型(table/view/index...);不存在返回 null。</summary>
@@ -301,5 +341,25 @@ public sealed class Database
             path       TEXT    NOT NULL,
             created_at INTEGER NOT NULL,
             sort_order INTEGER NOT NULL DEFAULT 0
-        );";
+        );
+
+        -- 自定义分组(应用可分属多个分组,多对多)。parent_id 支持两级:顶层分组 parent_id 为空,子分组指向其父。
+        CREATE TABLE IF NOT EXISTS app_group (
+            id         INTEGER PRIMARY KEY,
+            name       TEXT    NOT NULL,
+            color      TEXT,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            parent_id  INTEGER,
+            icon_png   BLOB,
+            created_at INTEGER NOT NULL
+        );
+
+        -- 分组成员关联表。删除分组时先删本表对应行,成员自动回落「未分组」。
+        CREATE TABLE IF NOT EXISTS app_group_member (
+            group_id INTEGER NOT NULL REFERENCES app_group(id),
+            app_id   INTEGER NOT NULL REFERENCES app(id),
+            PRIMARY KEY (group_id, app_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_agm_app   ON app_group_member(app_id);
+        CREATE INDEX IF NOT EXISTS idx_agm_group ON app_group_member(group_id);";
 }

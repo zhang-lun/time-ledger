@@ -4,6 +4,7 @@
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         xmlns:local="clr-namespace:TimeLedger.App"
+        xmlns:vm="clr-namespace:TimeLedger.App.ViewModels"
         mc:Ignorable="d"
         Title="Time Ledger" Height="580" Width="900"
         Background="#F3F4F6" FontFamily="Segoe UI, Microsoft YaHei UI"
@@ -13,6 +14,72 @@
         <local:BoolToVisibilityConverter x:Key="BoolToVis" />
         <local:BoolToVisibilityConverter x:Key="InvBoolToVis" Invert="True" />
         <local:FractionToPixelConverter x:Key="FracToPx" />
+        <local:NavSelectedConverter x:Key="NavSel" />
+        <local:MultiEqualsConverter x:Key="NavKeyEq" />
+
+        <!-- 分组树的 TreeViewItem 模板:标题内容列 = *(撑满整行),右停靠数值列才能对齐右边缘 -->
+        <Style x:Key="StretchTreeItem" TargetType="TreeViewItem">
+            <Setter Property="IsExpanded" Value="{Binding IsExpanded, Mode=TwoWay}" />
+            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+            <Setter Property="Margin" Value="0,1" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TreeViewItem">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="18" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <!-- 展开/收起箭头 -->
+                            <ToggleButton x:Name="Expander" Grid.Row="0" Grid.Column="0"
+                                          IsChecked="{Binding IsExpanded, RelativeSource={RelativeSource TemplatedParent}}"
+                                          ClickMode="Press" Focusable="False" VerticalAlignment="Center">
+                                <ToggleButton.Template>
+                                    <ControlTemplate TargetType="ToggleButton">
+                                        <Border Background="Transparent" Width="18" Height="18">
+                                            <Path x:Name="Arrow" Width="7" Height="7" Stretch="Fill"
+                                                  Fill="#94A3B8" Data="M 0 0 L 4 4 L 0 8 Z"
+                                                  HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                  RenderTransformOrigin="0.5,0.5" />
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsChecked" Value="True">
+                                                <Setter TargetName="Arrow" Property="RenderTransform">
+                                                    <Setter.Value>
+                                                        <RotateTransform Angle="90" />
+                                                    </Setter.Value>
+                                                </Setter>
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </ToggleButton.Template>
+                            </ToggleButton>
+                            <!-- 标题内容:列 = *,填满整行 -->
+                            <Border Grid.Row="0" Grid.Column="1" Background="Transparent"
+                                    Padding="{TemplateBinding Padding}">
+                                <ContentPresenter x:Name="PART_Header" ContentSource="Header"
+                                                  HorizontalAlignment="Stretch" />
+                            </Border>
+                            <!-- 子项:相对父级缩进 18(与箭头列同宽),各级右边缘保持一致 -->
+                            <ItemsPresenter x:Name="ItemsHost" Grid.Row="1" Grid.Column="1" />
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsExpanded" Value="False">
+                                <Setter TargetName="ItemsHost" Property="Visibility" Value="Collapsed" />
+                            </Trigger>
+                            <Trigger Property="HasItems" Value="False">
+                                <Setter TargetName="Expander" Property="Visibility" Value="Hidden" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
 
         <!-- 侧栏导航项 -->
         <Style x:Key="NavItem" TargetType="ListBoxItem">
@@ -40,6 +107,37 @@
                                 </MultiTrigger.Conditions>
                                 <Setter TargetName="Bd" Property="Background" Value="#334155" />
                             </MultiTrigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 侧栏导航链接(自定义键高亮:SelectedNavKey == Tag 时选中) -->
+        <Style x:Key="NavLink" TargetType="Button">
+            <Setter Property="Foreground" Value="#CBD5E1" />
+            <Setter Property="FontSize" Value="14" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="HorizontalContentAlignment" Value="Left" />
+            <Setter Property="Command"
+                    Value="{Binding DataContext.SelectNavCommand, RelativeSource={RelativeSource AncestorType=DockPanel}}" />
+            <Setter Property="CommandParameter" Value="{Binding Tag, RelativeSource={RelativeSource Self}}" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd" CornerRadius="8" Margin="10,2" Padding="18,10">
+                            <Border.Background>
+                                <MultiBinding Converter="{StaticResource NavSel}">
+                                    <Binding Path="DataContext.SelectedNavKey" RelativeSource="{RelativeSource AncestorType=DockPanel}" />
+                                    <Binding Path="Tag" RelativeSource="{RelativeSource TemplatedParent}" />
+                                </MultiBinding>
+                            </Border.Background>
+                            <ContentPresenter VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.85" />
+                            </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
@@ -398,15 +496,16 @@
                     Command="{Binding LaunchAndTrackCommand}"
                     ToolTip="选择一个程序启动,并自动加入关注、落盘统计" />
 
-            <ListBox SelectedIndex="{Binding SelectedTab, Mode=TwoWay}"
-                     Background="Transparent" BorderThickness="0"
-                     ItemContainerStyle="{StaticResource NavItem}">
-                <ListBoxItem Content="实时" />
-                <ListBoxItem Content="关注" />
-                <ListBoxItem Content="忽略" />
-                <ListBoxItem Content="详情" />
-                <ListBoxItem Content="配置" />
-            </ListBox>
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <StackPanel Margin="0,2,0,8">
+                    <Button Content="实时" Tag="live" Style="{StaticResource NavLink}" />
+                    <Button Content="关注" Tag="whitelist" Style="{StaticResource NavLink}" />
+                    <Button Content="忽略" Tag="blacklist" Style="{StaticResource NavLink}" />
+                    <Button Content="分组" Tag="groups" Style="{StaticResource NavLink}" />
+                    <Button Content="详情" Tag="details" Style="{StaticResource NavLink}" />
+                    <Button Content="配置" Tag="config" Style="{StaticResource NavLink}" />
+                </StackPanel>
+            </ScrollViewer>
         </DockPanel>
 
         <!-- 右侧内容(无标签头,跟随 SelectedTab 切换) -->
@@ -538,6 +637,9 @@
                                               CommandParameter="{Binding PlacementTarget.SelectedItem, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
                                     <Separator />
                                     <MenuItem Header="附件" SubmenuOpened="AttachmentsMenu_SubmenuOpened">
+                                        <MenuItem Header="(加载…)" />
+                                    </MenuItem>
+                                    <MenuItem Header="所属分组" SubmenuOpened="GroupsMenu_SubmenuOpened">
                                         <MenuItem Header="(加载…)" />
                                     </MenuItem>
                                     <Separator />
@@ -847,6 +949,187 @@
                         </Border>
                     </StackPanel>
                     </ScrollViewer>
+                </Border>
+            </TabItem>
+
+            <!-- 5 分组浏览(树形:分组 → 子分组 → 应用) -->
+            <TabItem>
+                <Border Style="{StaticResource Card}">
+                    <DockPanel>
+                        <!-- 顶部:标题 + 新建分组 + 刷新 -->
+                        <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
+                            <Button DockPanel.Dock="Right" Style="{StaticResource RefreshButton}"
+                                    VerticalAlignment="Center" Command="{Binding RefreshCommand}" />
+                            <Button DockPanel.Dock="Right" Content="+ 新建分组" VerticalAlignment="Center" Margin="0,0,10,0"
+                                    Foreground="#2563EB" Cursor="Hand" Command="{Binding CreateGroupCommand}">
+                                <Button.Template>
+                                    <ControlTemplate TargetType="Button">
+                                        <Border x:Name="Nb" CornerRadius="8" Padding="12,6" Background="#EEF2FF">
+                                            <ContentPresenter VerticalAlignment="Center" />
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True">
+                                                <Setter TargetName="Nb" Property="Background" Value="#DCE3FF" />
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </Button.Template>
+                            </Button>
+                            <TextBlock Text="分组" Style="{StaticResource PageTitle}" Margin="2,2,2,2" VerticalAlignment="Center" />
+                        </DockPanel>
+
+                        <!-- 列头:数值列从右边缘停靠,与行内右停靠对齐(不受树缩进影响) -->
+                        <DockPanel DockPanel.Dock="Top" Margin="6,0,6,6" LastChildFill="True">
+                            <TextBlock DockPanel.Dock="Right" Width="92" Text="最近使用" Foreground="#94A3B8" FontSize="12" TextAlignment="Right" />
+                            <TextBlock DockPanel.Dock="Right" Width="88" Text="累计" Foreground="#94A3B8" FontSize="12" TextAlignment="Right" />
+                            <TextBlock DockPanel.Dock="Right" Width="88" Text="累计前台" Foreground="#94A3B8" FontSize="12" TextAlignment="Right" />
+                            <TextBlock DockPanel.Dock="Right" Width="88" Text="今日前台" Foreground="#94A3B8" FontSize="12" TextAlignment="Right" />
+                            <TextBlock Text="应用" Foreground="#94A3B8" FontSize="12" Margin="26,0,0,0" />
+                        </DockPanel>
+
+                        <TreeView x:Name="GroupTreeView" ItemsSource="{Binding GroupTree}" Tag="{Binding}"
+                                  BorderThickness="0" Background="Transparent"
+                                  MouseDoubleClick="GroupTree_MouseDoubleClick"
+                                  ItemContainerStyle="{StaticResource StretchTreeItem}"
+                                  ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                  ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                  VirtualizingStackPanel.IsVirtualizing="False">
+                            <TreeView.Resources>
+                                <!-- 分组 / 子分组节点:文件夹图标(或自定义图标)+ 名称 + 右侧统计药丸,整行软色背景 -->
+                                <HierarchicalDataTemplate DataType="{x:Type vm:GroupTreeNodeVm}" ItemsSource="{Binding Children}">
+                                    <Border x:Name="GBar" Tag="{Binding DataContext, RelativeSource={RelativeSource AncestorType=TreeView}}"
+                                            Background="#F8FAFC" CornerRadius="8" Padding="8,6" Margin="0,1" AllowDrop="True"
+                                            PreviewMouseLeftButtonDown="GroupNode_PreviewMouseLeftButtonDown"
+                                            PreviewMouseMove="GroupNode_PreviewMouseMove"
+                                            Drop="GroupNode_Drop"
+                                            ToolTip="拖动可上下排序,右键管理">
+                                        <DockPanel LastChildFill="True">
+                                            <Border DockPanel.Dock="Right" x:Name="GPill" Background="#EEF2F7" CornerRadius="9"
+                                                    Padding="9,2" Margin="10,0,2,0" VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding Summary}" Foreground="#64748B" FontSize="11" />
+                                            </Border>
+                                            <!-- 自定义图标(有则显示图片,否则显示文件夹字形) -->
+                                            <Image x:Name="GImg" Width="17" Height="17" Margin="0,0,8,0" VerticalAlignment="Center"
+                                                   Source="{Binding IconSource}" RenderOptions.BitmapScalingMode="HighQuality"
+                                                   Visibility="Collapsed" />
+                                            <TextBlock x:Name="GIco" Text="&#xE8B7;" FontFamily="Segoe MDL2 Assets" FontSize="15"
+                                                       Foreground="{Binding ColorBrush}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                            <TextBlock Text="{Binding Name}" FontWeight="SemiBold" Foreground="#111827"
+                                                       VerticalAlignment="Center" />
+                                        </DockPanel>
+                                        <Border.Style>
+                                            <Style TargetType="Border">
+                                                <Setter Property="ContextMenu">
+                                                    <Setter.Value>
+                                                        <ContextMenu>
+                                                            <MenuItem Header="新建子分组"
+                                                                      Command="{Binding PlacementTarget.Tag.CreateSubgroupCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
+                                                                      CommandParameter="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+                                                            <MenuItem Header="重命名"
+                                                                      Command="{Binding PlacementTarget.Tag.RenameGroupCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
+                                                                      CommandParameter="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+                                                            <MenuItem Header="颜色" Tag="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
+                                                                      SubmenuOpened="GroupColorMenu_SubmenuOpened">
+                                                                <MenuItem Header="(加载…)" />
+                                                            </MenuItem>
+                                                            <MenuItem Header="设置图标" Tag="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
+                                                                      SubmenuOpened="GroupIconMenu_SubmenuOpened">
+                                                                <MenuItem Header="(加载…)" />
+                                                            </MenuItem>
+                                                            <MenuItem Header="删除分组"
+                                                                      Command="{Binding PlacementTarget.Tag.DeleteGroupCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
+                                                                      CommandParameter="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+                                                        </ContextMenu>
+                                                    </Setter.Value>
+                                                </Setter>
+                                                <Style.Triggers>
+                                                    <!-- 未分组伪节点:无右键菜单 -->
+                                                    <DataTrigger Binding="{Binding IsUngrouped}" Value="True">
+                                                        <Setter Property="ContextMenu" Value="{x:Null}" />
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Border.Style>
+                                    </Border>
+                                    <HierarchicalDataTemplate.Triggers>
+                                        <!-- 有自定义图标:显示图片,隐藏文件夹字形 -->
+                                        <DataTrigger Binding="{Binding HasCustomIcon}" Value="True">
+                                            <Setter TargetName="GImg" Property="Visibility" Value="Visible" />
+                                            <Setter TargetName="GIco" Property="Visibility" Value="Collapsed" />
+                                        </DataTrigger>
+                                        <!-- 子分组:更浅背景、稍小图标,视觉上作为二级 -->
+                                        <DataTrigger Binding="{Binding IsSubgroup}" Value="True">
+                                            <Setter TargetName="GBar" Property="Background" Value="#FBFCFE" />
+                                            <Setter TargetName="GIco" Property="Text" Value="&#xED41;" />
+                                            <Setter TargetName="GIco" Property="FontSize" Value="13" />
+                                        </DataTrigger>
+                                        <!-- 未分组:灰色文件夹图标 -->
+                                        <DataTrigger Binding="{Binding IsUngrouped}" Value="True">
+                                            <Setter TargetName="GIco" Property="Foreground" Value="#94A3B8" />
+                                            <Setter TargetName="GBar" Property="Background" Value="#F8FAFC" />
+                                        </DataTrigger>
+                                    </HierarchicalDataTemplate.Triggers>
+                                </HierarchicalDataTemplate>
+
+                                <!-- 应用叶子节点:名称左,数值从右边缘停靠(与表头对齐,不受缩进影响) -->
+                                <DataTemplate DataType="{x:Type vm:WhitelistRowVm}">
+                                    <Border x:Name="ARow" Tag="{Binding DataContext, RelativeSource={RelativeSource AncestorType=TreeView}}"
+                                            CornerRadius="6" Padding="6,4">
+                                        <Border.Style>
+                                            <Style TargetType="Border">
+                                                <Setter Property="Background" Value="Transparent" />
+                                                <Style.Triggers>
+                                                    <Trigger Property="IsMouseOver" Value="True">
+                                                        <Setter Property="Background" Value="#F1F5F9" />
+                                                    </Trigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Border.Style>
+                                        <DockPanel LastChildFill="True">
+                                            <TextBlock DockPanel.Dock="Right" Width="92" Text="{Binding LastUsed}" Foreground="#94A3B8"
+                                                       FontSize="12" TextAlignment="Right" VerticalAlignment="Center" />
+                                            <TextBlock DockPanel.Dock="Right" Width="88" Text="{Binding Cumulative}" Foreground="#374151"
+                                                       FontSize="12" TextAlignment="Right" VerticalAlignment="Center" />
+                                            <TextBlock DockPanel.Dock="Right" Width="88" Text="{Binding Foreground}" Foreground="#374151"
+                                                       FontSize="12" TextAlignment="Right" VerticalAlignment="Center" />
+                                            <TextBlock DockPanel.Dock="Right" Width="88" Text="{Binding TodayForeground}" Foreground="#2563EB"
+                                                       FontSize="12" FontWeight="Medium" TextAlignment="Right" VerticalAlignment="Center" />
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <Image Source="{Binding Icon}" Width="18" Height="18" Margin="0,0,9,0"
+                                                       VerticalAlignment="Center" RenderOptions.BitmapScalingMode="HighQuality" />
+                                                <TextBlock Text="{Binding DisplayName}" VerticalAlignment="Center" Foreground="#374151"
+                                                           TextTrimming="CharacterEllipsis" />
+                                            </StackPanel>
+                                        </DockPanel>
+                                        <Border.ContextMenu>
+                                            <ContextMenu>
+                                                <MenuItem Header="打开程序"
+                                                          Command="{Binding PlacementTarget.Tag.LaunchExistingCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
+                                                          CommandParameter="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+                                                <MenuItem Header="详情"
+                                                          Command="{Binding PlacementTarget.Tag.ShowDetailsCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
+                                                          CommandParameter="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+                                                <MenuItem Header="打开文件位置"
+                                                          Command="{Binding PlacementTarget.Tag.OpenFolderCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
+                                                          CommandParameter="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+                                                <Separator />
+                                                <MenuItem Header="所属分组" SubmenuOpened="GroupsMenu_SubmenuOpened">
+                                                    <MenuItem Header="(加载…)" />
+                                                </MenuItem>
+                                                <MenuItem Header="移出本分组"
+                                                          Command="{Binding PlacementTarget.Tag.RemoveFromGroupCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
+                                                          CommandParameter="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+                                                <Separator />
+                                                <MenuItem Header="加入忽略"
+                                                          Command="{Binding PlacementTarget.Tag.AddBlacklistCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
+                                                          CommandParameter="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+                                            </ContextMenu>
+                                        </Border.ContextMenu>
+                                    </Border>
+                                </DataTemplate>
+                            </TreeView.Resources>
+                        </TreeView>
+                    </DockPanel>
                 </Border>
             </TabItem>
         </TabControl>

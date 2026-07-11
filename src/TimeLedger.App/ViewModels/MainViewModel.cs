@@ -57,6 +57,9 @@ public sealed partial class WhitelistRowVm : ObservableObject, IEditableRow
     [ObservableProperty] private string? _exePath;
     [ObservableProperty] private bool _isEditing;
 
+    /// <summary>该行在分组树中所属的分组 id(仅分组树用;-1=未分组;关注页为 0 无意义)。</summary>
+    public long OwnerGroupId { get; set; }
+
     /// <summary>该应用的附件(额外文件路径),用于右键子菜单快速打开。</summary>
     public ObservableCollection<AttachmentVm> Attachments { get; } = new();
 }
@@ -97,6 +100,29 @@ public sealed partial class AttachmentVm : ObservableObject
 }
 
 public sealed record BlacklistRowVm(long AppId, ImageSource? Icon, string DisplayName) : IAppRow;
+
+/// <summary>分组树的一个分组节点。Children 混合子分组节点(GroupTreeNodeVm)与应用行(WhitelistRowVm)。</summary>
+public sealed partial class GroupTreeNodeVm : ObservableObject
+{
+    public long Id { get; }               // 分组 id;-1 表示「未分组」伪节点
+    public bool IsUngrouped { get; init; }
+    public bool IsSubgroup { get; init; }
+    public bool IsRealGroup => !IsUngrouped;
+    public bool CanAddSubgroup => IsRealGroup && !IsSubgroup;  // 仅顶层分组可加子分组(两级)
+    public GroupTreeNodeVm(long id) => Id = id;
+
+    [ObservableProperty] private string _name = "";
+    [ObservableProperty] private Brush _colorBrush = Brushes.Transparent;
+    [ObservableProperty] private string _summary = "";
+    [ObservableProperty] private bool _isExpanded = true;
+    /// <summary>自定义图标(用组内应用图标或指定文件);为空时视图回退到文件夹图标。</summary>
+    [ObservableProperty] private ImageSource? _iconSource;
+    public bool HasCustomIcon => IconSource is not null;
+    partial void OnIconSourceChanged(ImageSource? value) => OnPropertyChanged(nameof(HasCustomIcon));
+
+    /// <summary>子项:子分组节点 + 应用行(混合)。</summary>
+    public ObservableCollection<object> Children { get; } = new();
+}
 
 /// <summary>时间轴上一段使用的可视化片段。Fraction 为占全天(0..1)的比例;LeftPx/WidthPx 由 VM 按轨道宽算好。</summary>
 public sealed partial class TimelineSegmentVm : ObservableObject
@@ -191,11 +217,19 @@ public sealed partial class MainViewModel : ObservableObject
         RebuildLive();
         RefreshWhitelist();
         RefreshBlacklist();
+        RebuildGroupTree();
     }
 
     public ObservableCollection<LiveRowVm> LiveRows { get; } = new();
     public ObservableCollection<WhitelistRowVm> WhitelistRows { get; } = new();
     public ObservableCollection<BlacklistRowVm> BlacklistRows { get; } = new();
+
+    // ===== 分组浏览(树形:分组 → 子分组 → 应用) =====
+    // 分组树顶层节点(各顶层分组 + 未分组伪节点)。
+    public ObservableCollection<GroupTreeNodeVm> GroupTree { get; } = new();
+
+    // 侧栏主导航高亮键:live/whitelist/blacklist/groups/details/config。
+    [ObservableProperty] private string _selectedNavKey = "whitelist";
 
     // 详情/时间轴页
     public ObservableCollection<TimelineLaneVm> TimelineLanes { get; } = new();
@@ -275,6 +309,7 @@ public sealed partial class MainViewModel : ObservableObject
     {
         RefreshLive();
         RefreshWhitelist();
+        if (SelectedTab == 5) UpdateGroupTreeStats();
         if (++_tick % 5 == 0)
         {
             RefreshBlacklist();
@@ -299,7 +334,7 @@ public sealed partial class MainViewModel : ObservableObject
             var cumulative = ResolveCumulative(u.AppId, dbTotal, histExcl, thisRun);
             if (byId.TryGetValue(u.AppId, out var item))
             {
-                item.Icon = IconLoader.Load(u.ExePath);
+                item.Icon = IconLoader.LoadForApp(u.AppId, u.ExePath);
                 if (!item.IsEditing) item.DisplayName = u.DisplayName;
                 item.IsTracked = u.Mode == TrackMode.Always;
                 item.ThisRun = Format(thisRun);
@@ -310,7 +345,7 @@ public sealed partial class MainViewModel : ObservableObject
             {
                 LiveRows.Add(new LiveRowVm(u.AppId)
                 {
-                    Icon = IconLoader.Load(u.ExePath),
+                    Icon = IconLoader.LoadForApp(u.AppId, u.ExePath),
                     DisplayName = u.DisplayName,
                     IsTracked = u.Mode == TrackMode.Always,
                     ThisRun = Format(thisRun),
@@ -340,7 +375,7 @@ public sealed partial class MainViewModel : ObservableObject
             var cumulative = ResolveCumulative(u.AppId, dbTotal, histExcl, thisRun);
             LiveRows.Add(new LiveRowVm(u.AppId)
             {
-                Icon = IconLoader.Load(u.ExePath),
+                Icon = IconLoader.LoadForApp(u.AppId, u.ExePath),
                 DisplayName = u.DisplayName,
                 IsTracked = u.Mode == TrackMode.Always,
                 ThisRun = Format(thisRun),
@@ -352,86 +387,99 @@ public sealed partial class MainViewModel : ObservableObject
 
     // 增量刷新(每秒):叠加内存实时用量使数值逐秒增长;保留行身份与编辑状态。
     private void RefreshWhitelist()
+        => RefreshAppRows(WhitelistRows, _repo.GetWhitelistRows(_runContext.RunStartTs), WhitelistTodayOnly);
+
+    // 每秒刷新所需的公共上下文(内存快照/今日窗口/最近前台),避免每行重复查询。
+    private readonly struct AppStatContext
     {
-        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        var live = _live.GetSnapshot().ToDictionary(x => x.AppId);
-        // 今日(本地日)窗口,用于「今日前台」列。
+        public long Now { get; init; }
+        public Dictionary<long, LiveUsage> Live { get; init; }
+        public IReadOnlyDictionary<long, long> TodayFgMap { get; init; }
+        public IReadOnlyDictionary<long, long> LastFgMap { get; init; }
+    }
+
+    private AppStatContext BuildStatContext()
+    {
         var todayFrom = new DateTimeOffset(DateTime.SpecifyKind(DateTime.Today, DateTimeKind.Local)).ToUnixTimeSeconds();
-        var todayFgMap = _repo.GetForegroundByAppInRange(todayFrom, todayFrom + 86400);
-        // 各应用最后一次「前台」活动时间,用于「最近使用」列。
-        var lastFgMap = _repo.GetLastForegroundByApp();
+        return new AppStatContext
+        {
+            Now = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+            Live = _live.GetSnapshot().ToDictionary(x => x.AppId),
+            TodayFgMap = _repo.GetForegroundByAppInRange(todayFrom, todayFrom + 86400),
+            LastFgMap = _repo.GetLastForegroundByApp(),
+        };
+    }
+
+    // 把一条源数据的时长口径算好并写入行 VM(关注页/分组树共用)。返回该行今日前台秒(供过滤/汇总)。
+    private long ApplyAppRow(
+        WhitelistRowVm item,
+        (long AppId, string DisplayName, long ForegroundExclRun, long TotalExclRun, long ForegroundCurRun, long TotalCurRun, string? ExePath, long LastUsed) a,
+        in AppStatContext ctx)
+    {
+        long liveFg = 0, liveTotal = 0;
+        if (ctx.Live.TryGetValue(a.AppId, out var lu))
+        {
+            liveFg = lu.ForegroundSeconds;
+            liveTotal = lu.ForegroundSeconds + lu.BackgroundSeconds;
+        }
+        var curFg = Math.Max(liveFg, a.ForegroundCurRun);
+        var fg = a.ForegroundExclRun + curFg;
+        var todayFg = (ctx.TodayFgMap.TryGetValue(a.AppId, out var tf) ? tf : 0) + Math.Max(0, liveFg - a.ForegroundCurRun);
+        var dbTotalAll = a.TotalExclRun + a.TotalCurRun;
+        var total = ResolveCumulative(a.AppId, dbTotalAll, a.TotalExclRun, liveTotal);
+        var lastFg = ctx.LastFgMap.TryGetValue(a.AppId, out var lf) ? lf : 0;
+        long lastUsedTs;
+        if (liveFg > a.ForegroundCurRun) lastUsedTs = ctx.Now;
+        else if (lastFg > 0) lastUsedTs = lastFg;
+        else lastUsedTs = a.LastUsed;
+
+        item.Icon = IconLoader.LoadForApp(a.AppId, a.ExePath);
+        if (!item.IsEditing) item.DisplayName = a.DisplayName;
+        item.TodayForegroundSeconds = todayFg;
+        item.TodayForeground = Format(todayFg);
+        item.ForegroundSeconds = fg;
+        item.Foreground = Format(fg);
+        item.CumulativeSeconds = total;
+        item.Cumulative = Format(total);
+        item.LastUsedTs = lastUsedTs;
+        item.LastUsed = FormatRelative(lastUsedTs, ctx.Now);
+        item.ExePath = a.ExePath;
+        return todayFg;
+    }
+
+    // 关注页与分组浏览页共用的行更新逻辑(同一套时长口径/身份保留/今日过滤)。
+    private void RefreshAppRows(
+        ObservableCollection<WhitelistRowVm> target,
+        IReadOnlyList<(long AppId, string DisplayName, long ForegroundExclRun, long TotalExclRun, long ForegroundCurRun, long TotalCurRun, string? ExePath, long LastUsed)> sourceRows,
+        bool todayOnly)
+    {
+        var ctx = BuildStatContext();
         var byId = new Dictionary<long, WhitelistRowVm>();
-        foreach (var r in WhitelistRows) byId[r.AppId] = r;
+        foreach (var r in target) byId[r.AppId] = r;
         var seen = new HashSet<long>();
 
-        foreach (var a in _repo.GetWhitelistRows(_runContext.RunStartTs))
+        foreach (var a in sourceRows)
         {
-            long liveFg = 0, liveTotal = 0;
-            if (live.TryGetValue(a.AppId, out var lu))
+            if (!byId.TryGetValue(a.AppId, out var item))
             {
-                liveFg = lu.ForegroundSeconds;
-                liveTotal = lu.ForegroundSeconds + lu.BackgroundSeconds;
-            }
-            // 本次运行量取"内存实时"与"已落库本次"的较大者:运行中内存领先(平滑跳秒),
-            // 程序退出内存清零后由已落库值兜底,避免总量回退。
-            var curFg = Math.Max(liveFg, a.ForegroundCurRun);
-            var fg = a.ForegroundExclRun + curFg;
-            // 今日前台:今天已落库前台段合计 + 当前运行未落库的前台增量(最近数秒,归今天)。
-            var todayFg = (todayFgMap.TryGetValue(a.AppId, out var tf) ? tf : 0) + Math.Max(0, liveFg - a.ForegroundCurRun);
-
-            // 「只显示今日」:跳过今天没有前台使用的应用(不加入 seen → 若已在列表则被移除)。
-            if (WhitelistTodayOnly && todayFg <= 0) continue;
-            seen.Add(a.AppId);
-            // 累计走统一口径:max(数据库总量, 历史排除本次 + 内存本次, 历史下限),保证只增不减且与实时页一致。
-            var dbTotalAll = a.TotalExclRun + a.TotalCurRun;
-            var total = ResolveCumulative(a.AppId, dbTotalAll, a.TotalExclRun, liveTotal);
-            // 「最近使用」= 最后一次「前台」活动时间:当前正处于前台(有未落库前台增量)显示"刚刚";
-            // 否则取库中该应用最后的前台段结束时刻;从无前台记录时退化到最后活动时间。
-            // (改用前台活动时间,修复:后台常驻/跨零点长期运行的应用「最近使用」显示错误的问题)
-            var lastFg = lastFgMap.TryGetValue(a.AppId, out var lf) ? lf : 0;
-            long lastUsedTs;
-            if (liveFg > a.ForegroundCurRun) lastUsedTs = now;
-            else if (lastFg > 0) lastUsedTs = lastFg;
-            else lastUsedTs = a.LastUsed;
-
-            if (byId.TryGetValue(a.AppId, out var item))
-            {
-                item.Icon = IconLoader.Load(a.ExePath);
-                if (!item.IsEditing) item.DisplayName = a.DisplayName;
-                item.TodayForegroundSeconds = todayFg;
-                item.TodayForeground = Format(todayFg);
-                item.ForegroundSeconds = fg;
-                item.Foreground = Format(fg);
-                item.CumulativeSeconds = total;
-                item.Cumulative = Format(total);
-                item.LastUsedTs = lastUsedTs;
-                item.LastUsed = FormatRelative(lastUsedTs, now);
-                item.ExePath = a.ExePath;
+                item = new WhitelistRowVm(a.AppId);
+                LoadAttachments(item);
+                var todayFgNew = ApplyAppRow(item, a, ctx);
+                if (todayOnly && todayFgNew <= 0) continue;
+                seen.Add(a.AppId);
+                target.Add(item);
             }
             else
             {
-                var row = new WhitelistRowVm(a.AppId)
-                {
-                    Icon = IconLoader.Load(a.ExePath),
-                    DisplayName = a.DisplayName,
-                    TodayForegroundSeconds = todayFg,
-                    TodayForeground = Format(todayFg),
-                    ForegroundSeconds = fg,
-                    Foreground = Format(fg),
-                    CumulativeSeconds = total,
-                    Cumulative = Format(total),
-                    LastUsedTs = lastUsedTs,
-                    LastUsed = FormatRelative(lastUsedTs, now),
-                    ExePath = a.ExePath,
-                };
-                LoadAttachments(row);
-                WhitelistRows.Add(row);
+                var todayFg = ApplyAppRow(item, a, ctx);
+                if (todayOnly && todayFg <= 0) continue;
+                seen.Add(a.AppId);
             }
         }
 
-        for (int i = WhitelistRows.Count - 1; i >= 0; i--)
-            if (!seen.Contains(WhitelistRows[i].AppId) && !WhitelistRows[i].IsEditing)
-                WhitelistRows.RemoveAt(i);
+        for (int i = target.Count - 1; i >= 0; i--)
+            if (!seen.Contains(target[i].AppId) && !target[i].IsEditing)
+                target.RemoveAt(i);
     }
 
     private void RefreshBlacklist()
@@ -440,6 +488,333 @@ public sealed partial class MainViewModel : ObservableObject
         foreach (var a in _repo.GetAppsWithCumulative(TrackMode.Never))
             BlacklistRows.Add(new BlacklistRowVm(a.AppId, IconLoader.Load(a.ExePath), a.DisplayName));
     }
+
+    // ===== 分组浏览(树形) =====
+
+    private static readonly string[] GroupPalette =
+        { "#2563EB", "#16A34A", "#DB2777", "#D97706", "#7C3AED", "#0891B2", "#DC2626", "#4B5563" };
+
+    // 记住各分组节点的展开状态(重建树时恢复);key 为分组 id(-1=未分组)。
+    private readonly Dictionary<long, bool> _groupExpanded = new();
+
+    private static Brush MakeBrushFromHex(string hex)
+    {
+        try
+        {
+            var c = (Color)System.Windows.Media.ColorConverter.ConvertFromString(hex);
+            var b = new SolidColorBrush(c);
+            b.Freeze();
+            return b;
+        }
+        catch { return Brushes.Gray; }
+    }
+
+    // 全量重建分组树(结构变化时调用:增删分组、移动应用、改名等)。保留展开状态。
+    private void RebuildGroupTree()
+    {
+        // 记录当前展开状态。
+        foreach (var n in EnumerateNodes(GroupTree)) _groupExpanded[n.Id] = n.IsExpanded;
+
+        var ctx = BuildStatContext();
+        var groups = _repo.GetGroups();
+        var tops = groups.Where(g => g.ParentId is null).ToList();
+        var subsByParent = groups.Where(g => g.ParentId is not null)
+                                 .GroupBy(g => g.ParentId!.Value)
+                                 .ToDictionary(x => x.Key, x => x.ToList());
+        var palIdx = 0;
+
+        GroupTree.Clear();
+        foreach (var g in tops)
+        {
+            var node = MakeGroupNode(g, isSub: false, ref palIdx);
+            // 直接成员应用。
+            foreach (var row in BuildGroupAppRows(g.Id, ctx)) node.Children.Add(row);
+            // 子分组。
+            if (subsByParent.TryGetValue(g.Id, out var subs))
+                foreach (var sg in subs)
+                {
+                    var subNode = MakeGroupNode(sg, isSub: true, ref palIdx);
+                    foreach (var row in BuildGroupAppRows(sg.Id, ctx)) subNode.Children.Add(row);
+                    node.Children.Add(subNode);
+                }
+            GroupTree.Add(node);
+        }
+
+        // 未分组(没有加入任何分组的关注应用)。
+        var ungrouped = new GroupTreeNodeVm(-1)
+        {
+            IsUngrouped = true,
+            Name = "未分组",
+            IsExpanded = _groupExpanded.TryGetValue(-1, out var ue) ? ue : true,
+        };
+        foreach (var row in BuildUngroupedAppRows(ctx)) ungrouped.Children.Add(row);
+        GroupTree.Add(ungrouped);
+
+        UpdateGroupSummaries();
+    }
+
+    private GroupTreeNodeVm MakeGroupNode(Core.Models.AppGroup g, bool isSub, ref int palIdx)
+    {
+        var hex = string.IsNullOrWhiteSpace(g.Color) ? GroupPalette[palIdx % GroupPalette.Length] : g.Color!;
+        palIdx++;
+        return new GroupTreeNodeVm(g.Id)
+        {
+            IsSubgroup = isSub,
+            Name = g.Name,
+            ColorBrush = MakeBrushFromHex(hex),
+            IconSource = IconLoader.FromPng(g.IconPng),
+            IsExpanded = _groupExpanded.TryGetValue(g.Id, out var e) ? e : true,
+        };
+    }
+
+    private IEnumerable<WhitelistRowVm> BuildGroupAppRows(long groupId, AppStatContext ctx)
+    {
+        foreach (var a in _repo.GetGroupAppRows(groupId, ungrouped: false, _runContext.RunStartTs))
+        {
+            var row = new WhitelistRowVm(a.AppId) { OwnerGroupId = groupId };
+            LoadAttachments(row);
+            ApplyAppRow(row, a, ctx);
+            yield return row;
+        }
+    }
+
+    private IEnumerable<WhitelistRowVm> BuildUngroupedAppRows(AppStatContext ctx)
+    {
+        foreach (var a in _repo.GetGroupAppRows(null, ungrouped: true, _runContext.RunStartTs))
+        {
+            var row = new WhitelistRowVm(a.AppId) { OwnerGroupId = -1 };
+            LoadAttachments(row);
+            ApplyAppRow(row, a, ctx);
+            yield return row;
+        }
+    }
+
+    // 每秒:仅更新树中已有应用行的数值 + 各节点汇总,不改结构(保留展开/选中)。
+    private void UpdateGroupTreeStats()
+    {
+        var ctx = BuildStatContext();
+        // 关注应用数值一次取全,按 appId 建索引。
+        var byId = _repo.GetWhitelistRows(_runContext.RunStartTs).ToDictionary(x => x.AppId, x => x);
+        foreach (var row in EnumerateAppRows(GroupTree))
+            if (byId.TryGetValue(row.AppId, out var a) && !row.IsEditing)
+                ApplyAppRow(row, a, ctx);
+        UpdateGroupSummaries();
+    }
+
+    // 计算各节点综合统计:子分组=自身应用;顶层=直接应用 + 各子分组。
+    private void UpdateGroupSummaries()
+    {
+        foreach (var top in GroupTree)
+        {
+            long today = 0, cum = 0; int count = 0;
+            foreach (var child in top.Children)
+            {
+                if (child is WhitelistRowVm r) { today += r.TodayForegroundSeconds; cum += r.CumulativeSeconds; count++; }
+                else if (child is GroupTreeNodeVm sub)
+                {
+                    long st = 0, sc = 0; int scnt = 0;
+                    foreach (var sr in sub.Children.OfType<WhitelistRowVm>())
+                    { st += sr.TodayForegroundSeconds; sc += sr.CumulativeSeconds; scnt++; }
+                    sub.Summary = $"{scnt} · 今日 {Format(st)} · 累计 {Format(sc)}";
+                    today += st; cum += sc; count += scnt;
+                }
+            }
+            top.Summary = $"{count} · 今日 {Format(today)} · 累计 {Format(cum)}";
+        }
+    }
+
+    private static IEnumerable<GroupTreeNodeVm> EnumerateNodes(IEnumerable<GroupTreeNodeVm> nodes)
+    {
+        foreach (var n in nodes)
+        {
+            yield return n;
+            foreach (var sub in n.Children.OfType<GroupTreeNodeVm>())
+                yield return sub;
+        }
+    }
+
+    private static IEnumerable<WhitelistRowVm> EnumerateAppRows(IEnumerable<GroupTreeNodeVm> nodes)
+    {
+        foreach (var n in nodes)
+        {
+            foreach (var child in n.Children)
+            {
+                if (child is WhitelistRowVm r) yield return r;
+                else if (child is GroupTreeNodeVm sub)
+                    foreach (var sr in sub.Children.OfType<WhitelistRowVm>()) yield return sr;
+            }
+        }
+    }
+
+    // 侧栏主导航:切换到指定页。分组统一进入「分组」页(SelectedTab=5)。
+    [RelayCommand]
+    private void SelectNav(string? key)
+    {
+        if (string.IsNullOrEmpty(key)) return;
+        SelectedNavKey = key;
+        switch (key)
+        {
+            case "live": SelectedTab = 0; break;
+            case "whitelist": SelectedTab = 1; break;
+            case "blacklist": SelectedTab = 2; break;
+            case "details": SelectedTab = 3; break;
+            case "config": SelectedTab = 4; break;
+            case "groups": SelectedTab = 5; RebuildGroupTree(); break;
+        }
+    }
+
+    [RelayCommand]
+    private void CreateGroup()
+    {
+        var name = Microsoft.VisualBasic.Interaction.InputBox("新分组名称:", "新建分组", "新分组");
+        if (string.IsNullOrWhiteSpace(name)) return;
+        _repo.CreateGroup(name.Trim());
+        RebuildGroupTree();
+    }
+
+    // 在某顶层分组下新建子分组。
+    [RelayCommand]
+    private void CreateSubgroup(object? param)
+    {
+        if (param is not GroupTreeNodeVm { IsRealGroup: true, IsSubgroup: false } node) return;
+        var name = Microsoft.VisualBasic.Interaction.InputBox($"「{node.Name}」的子分组名称:", "新建子分组", "子分组");
+        if (string.IsNullOrWhiteSpace(name)) return;
+        _repo.CreateGroup(name.Trim(), parentId: node.Id);
+        _groupExpanded[node.Id] = true;
+        RebuildGroupTree();
+    }
+
+    [RelayCommand]
+    private void RenameGroup(object? param)
+    {
+        if (param is not GroupTreeNodeVm { IsRealGroup: true } node) return;
+        var name = Microsoft.VisualBasic.Interaction.InputBox("分组名称:", "重命名分组", node.Name);
+        if (string.IsNullOrWhiteSpace(name)) return;
+        _repo.RenameGroup(node.Id, name.Trim());
+        RebuildGroupTree();
+    }
+
+    [RelayCommand]
+    private void DeleteGroup(object? param)
+    {
+        if (param is not GroupTreeNodeVm { IsRealGroup: true } node) return;
+        var extra = node.IsSubgroup ? "" : "\n\n其子分组会提升为顶层分组。";
+        if (System.Windows.MessageBox.Show(
+                $"确定删除分组「{node.Name}」吗?\n\n组内应用不会被删除,只是移出该分组(若不属于其它分组则回到「未分组」)。{extra}",
+                "Time Ledger — 删除分组",
+                System.Windows.MessageBoxButton.OKCancel, System.Windows.MessageBoxImage.Warning)
+            != System.Windows.MessageBoxResult.OK)
+            return;
+        _repo.DeleteGroup(node.Id);
+        RebuildGroupTree();
+    }
+
+    // 把某应用从它当前所在的分组移除(应用节点右键「移出本分组」)。
+    [RelayCommand]
+    private void RemoveFromGroup(object? param)
+    {
+        if (param is not WhitelistRowVm row || row.OwnerGroupId <= 0) return;
+        _repo.RemoveAppFromGroup(row.AppId, row.OwnerGroupId);
+        RebuildGroupTree();
+    }
+
+    // 可选的分组图标配色(驱动文件夹图标颜色);供右键「颜色」子菜单使用。
+    public IReadOnlyList<(string Name, string Hex)> GroupColorChoices { get; } = new (string, string)[]
+    {
+        ("蓝", "#2563EB"), ("绿", "#16A34A"), ("粉", "#DB2777"), ("橙", "#D97706"),
+        ("紫", "#7C3AED"), ("青", "#0891B2"), ("红", "#DC2626"), ("灰", "#4B5563"),
+    };
+
+    // 设置分组图标颜色(右键「颜色」子菜单调用)。
+    public void SetGroupColorFor(long groupId, string hex)
+    {
+        _repo.SetGroupColor(groupId, hex);
+        RebuildGroupTree();
+    }
+
+    // ---- 分组图标自定义 ----
+
+    // 用组内某个应用的图标作为分组图标(右键「设置图标 → 用应用图标」)。
+    public void SetGroupIconFromApp(long groupId, long appId)
+    {
+        var png = _repo.GetIconByAppId(appId);
+        if (png is { Length: > 0 }) _repo.SetGroupIcon(groupId, png);
+        RebuildGroupTree();
+    }
+
+    // 从图标/图片文件设置分组图标(右键「设置图标 → 选择图标文件…」)。
+    public void SetGroupIconFromFile(long groupId)
+    {
+        var dlg = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = "选择分组图标",
+            Filter = "图标/图片 (*.ico;*.png;*.jpg;*.jpeg;*.bmp;*.exe)|*.ico;*.png;*.jpg;*.jpeg;*.bmp;*.exe|所有文件 (*.*)|*.*",
+        };
+        if (dlg.ShowDialog() != true) return;
+        var png = IconLoader.EncodeIconFile(dlg.FileName);
+        if (png is { Length: > 0 }) _repo.SetGroupIcon(groupId, png);
+        else System.Windows.MessageBox.Show("无法读取该文件为图标。", "Time Ledger",
+            System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Warning);
+        RebuildGroupTree();
+    }
+
+    // 清除分组自定义图标,回退到文件夹图标(右键「设置图标 → 恢复默认」)。
+    public void ClearGroupIcon(long groupId)
+    {
+        _repo.SetGroupIcon(groupId, null);
+        RebuildGroupTree();
+    }
+
+    // 供「设置图标」子菜单读取某分组的直接成员应用(用于「用应用图标」列表)。
+    public IReadOnlyList<(long AppId, string DisplayName)> GetGroupMemberApps(long groupId)
+        => _repo.GetGroupAppRows(groupId, ungrouped: false, _runContext.RunStartTs)
+                .Select(a => (a.AppId, a.DisplayName)).ToList();
+
+    // 分组节点上下拖动排序:把 draggedId 移到 targetId 位置。仅同级之间生效(顶层↔顶层,或同父子分组)。
+    public void ReorderGroup(long draggedId, long targetId)
+    {
+        if (draggedId == targetId) return;
+        var groups = _repo.GetGroups();
+        var dragged = groups.FirstOrDefault(g => g.Id == draggedId);
+        var target = groups.FirstOrDefault(g => g.Id == targetId);
+        if (dragged is null || target is null) return;
+        // 仅同级重排(父相同)。
+        if (dragged.ParentId != target.ParentId) return;
+
+        var siblings = groups.Where(g => g.ParentId == dragged.ParentId).OrderBy(g => g.SortOrder).ThenBy(g => g.Id).Select(g => g.Id).ToList();
+        var from = siblings.IndexOf(draggedId);
+        var to = siblings.IndexOf(targetId);
+        if (from < 0 || to < 0) return;
+        siblings.RemoveAt(from);
+        siblings.Insert(to, draggedId);
+        _repo.SetGroupOrder(siblings);
+        RebuildGroupTree();
+    }
+
+    // 切换某应用与某分组的归属(右键勾选子菜单调用)。
+    public void ToggleAppGroup(long appId, long groupId, bool add)
+    {
+        if (add) _repo.AddAppToGroup(appId, groupId);
+        else _repo.RemoveAppFromGroup(appId, groupId);
+        RebuildGroupTree();
+    }
+
+    // 供右键子菜单读取某应用当前所属分组(勾选态)。
+    public IReadOnlyList<long> GetGroupIdsForApp(long appId) => _repo.GetGroupIdsForApp(appId);
+
+    // 供「所属分组」子菜单读取全部分组(含层级)。
+    public IReadOnlyList<Core.Models.AppGroup> GetAllGroups() => _repo.GetGroups();
+
+    // 新建分组并把某应用加入(右键子菜单「新建分组并加入…」)。
+    public void CreateGroupWithApp(long appId)
+    {
+        var name = Microsoft.VisualBasic.Interaction.InputBox("新分组名称:", "新建分组", "新分组");
+        if (string.IsNullOrWhiteSpace(name)) return;
+        var id = _repo.CreateGroup(name.Trim());
+        _repo.AddAppToGroup(appId, id);
+        RebuildGroupTree();
+    }
+
 
     [RelayCommand]
     private void AddWhitelist(object? row)
@@ -450,7 +825,14 @@ public sealed partial class MainViewModel : ObservableObject
     [RelayCommand]
     private void AddBlacklist(object? row)
     {
-        if (row is IAppRow a) SetMode(a.AppId, TrackMode.Never);
+        if (row is not IAppRow a) return;
+        // 忽略应用不纳入统计:清除其累计数据、退出所有分组,再切到 NEVER。
+        _repo.ClearAppStats(a.AppId);
+        _repo.RemoveAppFromAllGroups(a.AppId);
+        _live.ResetRunTotals(a.AppId);
+        _cumulativeFloor.Remove(a.AppId);
+        SetMode(a.AppId, TrackMode.Never);
+        if (SelectedTab == 5) RebuildGroupTree();
     }
 
     [RelayCommand]
@@ -467,6 +849,7 @@ public sealed partial class MainViewModel : ObservableObject
         RefreshLive();
         RefreshWhitelist();
         RefreshBlacklist();
+        if (SelectedTab == 5) RebuildGroupTree();
     }
 
     // 清除某个关注应用的全部统计数据(二次确认)。清除后该应用退出关注(恢复默认),
@@ -496,6 +879,7 @@ public sealed partial class MainViewModel : ObservableObject
         RefreshLive();
         RefreshWhitelist();
         RefreshBlacklist();
+        if (SelectedTab == 5) RebuildGroupTree();
     }
 
     [RelayCommand]
@@ -504,6 +888,7 @@ public sealed partial class MainViewModel : ObservableObject
         RebuildLive();
         RefreshWhitelist();
         RefreshBlacklist();
+        if (SelectedTab == 5) RebuildGroupTree();
     }
 
     // 导出全部数据为 .tljson 文件(见 docs/DESIGN.md §12.6)。
