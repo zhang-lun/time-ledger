@@ -602,24 +602,25 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     // 计算各节点综合统计:子分组=自身应用;顶层=直接应用 + 各子分组。
+    // 汇总口径为「累计前台」(ForegroundSeconds),不含后台时长。
     private void UpdateGroupSummaries()
     {
         foreach (var top in GroupTree)
         {
-            long today = 0, cum = 0; int count = 0;
+            long today = 0, fg = 0; int count = 0;
             foreach (var child in top.Children)
             {
-                if (child is WhitelistRowVm r) { today += r.TodayForegroundSeconds; cum += r.CumulativeSeconds; count++; }
+                if (child is WhitelistRowVm r) { today += r.TodayForegroundSeconds; fg += r.ForegroundSeconds; count++; }
                 else if (child is GroupTreeNodeVm sub)
                 {
-                    long st = 0, sc = 0; int scnt = 0;
+                    long st = 0, sf = 0; int scnt = 0;
                     foreach (var sr in sub.Children.OfType<WhitelistRowVm>())
-                    { st += sr.TodayForegroundSeconds; sc += sr.CumulativeSeconds; scnt++; }
-                    sub.Summary = $"{scnt} · 今日 {Format(st)} · 累计 {Format(sc)}";
-                    today += st; cum += sc; count += scnt;
+                    { st += sr.TodayForegroundSeconds; sf += sr.ForegroundSeconds; scnt++; }
+                    sub.Summary = $"{scnt} · 今日 {Format(st)} · 累计前台 {Format(sf)}";
+                    today += st; fg += sf; count += scnt;
                 }
             }
-            top.Summary = $"{count} · 今日 {Format(today)} · 累计 {Format(cum)}";
+            top.Summary = $"{count} · 今日 {Format(today)} · 累计前台 {Format(fg)}";
         }
     }
 
@@ -735,10 +736,15 @@ public sealed partial class MainViewModel : ObservableObject
     // ---- 分组图标自定义 ----
 
     // 用组内某个应用的图标作为分组图标(右键「设置图标 → 用应用图标」)。
-    public void SetGroupIconFromApp(long groupId, long appId)
+    // 优先用已缓存的图标 PNG;没有则从该应用 exe 现场提取,保证一定能拿到图标。
+    public void SetGroupIconFromApp(long groupId, long appId, string? exePath)
     {
         var png = _repo.GetIconByAppId(appId);
+        if (png is not { Length: > 0 } && !string.IsNullOrWhiteSpace(exePath))
+            png = IconLoader.EncodeIconFile(exePath!);
         if (png is { Length: > 0 }) _repo.SetGroupIcon(groupId, png);
+        else System.Windows.MessageBox.Show("该应用暂时取不到图标,可改用「选择图标文件…」。", "Time Ledger",
+            System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Information);
         RebuildGroupTree();
     }
 
@@ -766,9 +772,9 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     // 供「设置图标」子菜单读取某分组的直接成员应用(用于「用应用图标」列表)。
-    public IReadOnlyList<(long AppId, string DisplayName)> GetGroupMemberApps(long groupId)
+    public IReadOnlyList<(long AppId, string DisplayName, string? ExePath)> GetGroupMemberApps(long groupId)
         => _repo.GetGroupAppRows(groupId, ungrouped: false, _runContext.RunStartTs)
-                .Select(a => (a.AppId, a.DisplayName)).ToList();
+                .Select(a => (a.AppId, a.DisplayName, a.ExePath)).ToList();
 
     // 分组节点上下拖动排序:把 draggedId 移到 targetId 位置。仅同级之间生效(顶层↔顶层,或同父子分组)。
     public void ReorderGroup(long draggedId, long targetId)
@@ -877,6 +883,52 @@ public sealed partial class MainViewModel : ObservableObject
         _cumulativeFloor.Remove(a.AppId);
 
         RefreshLive();
+        RefreshWhitelist();
+        RefreshBlacklist();
+        if (SelectedTab == 5) RebuildGroupTree();
+    }
+
+    // 合并应用:把当前应用合并进用户选择的目标应用(二次确认,不可逆)。
+    // 合并后统一使用目标的关注状态/名称/图标/附件/分组;历史统计自动并入目标。
+    [RelayCommand]
+    private void MergeApp(object? row)
+    {
+        if (row is not IAppRow a) return;
+        var sourceName = row is WhitelistRowVm w ? w.DisplayName : "该应用";
+
+        // 组装可选目标(排除自身与忽略应用),带图标。
+        var targets = _repo.GetMergeTargets(a.AppId)
+            .Select(t => new MergePickerWindow.TargetItem(t.AppId, t.DisplayName, IconLoader.LoadForApp(t.AppId, t.ExePath)))
+            .ToList();
+        if (targets.Count == 0)
+        {
+            System.Windows.MessageBox.Show(
+                "没有可作为合并目标的其它应用。", "Time Ledger",
+                System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Information);
+            return;
+        }
+
+        var picker = new MergePickerWindow(sourceName, targets)
+        {
+            Owner = System.Windows.Application.Current.MainWindow,
+        };
+        if (picker.ShowDialog() != true || picker.SelectedAppId is not long targetId) return;
+
+        var targetName = targets.First(t => t.AppId == targetId).DisplayName;
+        var confirm = System.Windows.MessageBox.Show(
+            $"确定把「{sourceName}」合并进「{targetName}」吗?\n\n" +
+            "合并后两者的使用统计将累加到目标应用,并统一使用目标的名称、图标、关注状态与分组。此操作不可撤销。",
+            "Time Ledger — 合并应用",
+            System.Windows.MessageBoxButton.OKCancel, System.Windows.MessageBoxImage.Warning);
+        if (confirm != System.Windows.MessageBoxResult.OK) return;
+
+        _repo.MergeApps(a.AppId, targetId);
+        // 采集端刷新指纹缓存:正在运行的进程下一拍归到目标应用。
+        _live.InvalidateTrackModeCache();
+        // 清掉源应用的累计下限缓存,避免残留。
+        _cumulativeFloor.Remove(a.AppId);
+
+        RebuildLive();
         RefreshWhitelist();
         RefreshBlacklist();
         if (SelectedTab == 5) RebuildGroupTree();
@@ -1087,7 +1139,8 @@ public sealed partial class MainViewModel : ObservableObject
         if (row is not IAppRow r) return;
         var details = _repo.GetAppDetails(r.AppId);
         if (details is null) return;
-        new AppDetailsWindow(details)
+        var exes = _repo.GetExecutablesForApp(r.AppId);
+        new AppDetailsWindow(details, exes)
         {
             Owner = System.Windows.Application.Current.MainWindow,
         }.ShowDialog();
@@ -1103,6 +1156,24 @@ public sealed partial class MainViewModel : ObservableObject
             LiveRowVm l => l.ExePath,
             _ => null,
         };
+        if (string.IsNullOrWhiteSpace(exePath) || !System.IO.File.Exists(exePath))
+        {
+            System.Windows.MessageBox.Show(
+                "可执行文件不存在,无法定位。", "Time Ledger",
+                System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Information);
+            return;
+        }
+        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+            "explorer.exe", $"/select,\"{exePath}\"") { UseShellExecute = true });
+    }
+
+    // 供「打开文件位置」子菜单读取某应用的全部可执行文件(合并后可能多个)。
+    public IReadOnlyList<(long ExeId, string ExeName, string? ExePath)> GetExecutablesForApp(long appId)
+        => _repo.GetExecutablesForApp(appId);
+
+    // 在资源管理器中定位指定路径的可执行文件(子菜单点某个 exe 时调用)。
+    public void OpenExeLocation(string? exePath)
+    {
         if (string.IsNullOrWhiteSpace(exePath) || !System.IO.File.Exists(exePath))
         {
             System.Windows.MessageBox.Show(

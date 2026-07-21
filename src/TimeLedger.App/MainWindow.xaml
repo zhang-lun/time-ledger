@@ -618,16 +618,14 @@
                                   Sorting="WhitelistGrid_Sorting"
                                   MouseDoubleClick="WhitelistGrid_MouseDoubleClick">
                             <DataGrid.ContextMenu>
-                                <ContextMenu>
+                                <ContextMenu Opened="OpenLocationMenu_Opened">
                                     <MenuItem Header="打开程序"
                                               Command="{Binding PlacementTarget.Tag.LaunchExistingCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
                                               CommandParameter="{Binding PlacementTarget.SelectedItem, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
                                     <MenuItem Header="详情"
                                               Command="{Binding PlacementTarget.Tag.ShowDetailsCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
                                               CommandParameter="{Binding PlacementTarget.SelectedItem, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
-                                    <MenuItem Header="打开文件位置"
-                                              Command="{Binding PlacementTarget.Tag.OpenFolderCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
-                                              CommandParameter="{Binding PlacementTarget.SelectedItem, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+                                    <MenuItem Header="打开文件位置" Tag="openloc" />
                                     <Separator />
                                     <MenuItem Header="重命名"
                                               Command="{Binding PlacementTarget.Tag.RenameAppCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
@@ -650,6 +648,9 @@
                                               Command="{Binding PlacementTarget.Tag.AddBlacklistCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
                                               CommandParameter="{Binding PlacementTarget.SelectedItem, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
                                     <Separator />
+                                    <MenuItem Header="合并到…"
+                                              Command="{Binding PlacementTarget.Tag.MergeAppCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
+                                              CommandParameter="{Binding PlacementTarget.SelectedItem, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
                                     <MenuItem Header="清除统计数据…"
                                               Command="{Binding PlacementTarget.Tag.ClearStatsCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
                                               CommandParameter="{Binding PlacementTarget.SelectedItem, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
@@ -1002,61 +1003,45 @@
                                             PreviewMouseLeftButtonDown="GroupNode_PreviewMouseLeftButtonDown"
                                             PreviewMouseMove="GroupNode_PreviewMouseMove"
                                             Drop="GroupNode_Drop"
+                                            ContextMenuOpening="GroupNode_ContextMenuOpening"
                                             ToolTip="拖动可上下排序,右键管理">
+                                        <!-- 内联 ContextMenu(不放 Style,否则子菜单 SubmenuOpened 不触发);未分组节点在 Opening 里取消 -->
+                                        <Border.ContextMenu>
+                                            <ContextMenu>
+                                                <MenuItem Header="新建子分组"
+                                                          Command="{Binding PlacementTarget.Tag.CreateSubgroupCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
+                                                          CommandParameter="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+                                                <MenuItem Header="重命名"
+                                                          Command="{Binding PlacementTarget.Tag.RenameGroupCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
+                                                          CommandParameter="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+                                                <MenuItem Header="颜色" SubmenuOpened="GroupColorMenu_SubmenuOpened">
+                                                    <MenuItem Header="(加载…)" />
+                                                </MenuItem>
+                                                <MenuItem Header="设置图标" SubmenuOpened="GroupIconMenu_SubmenuOpened">
+                                                    <MenuItem Header="(加载…)" />
+                                                </MenuItem>
+                                                <MenuItem Header="删除分组"
+                                                          Command="{Binding PlacementTarget.Tag.DeleteGroupCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
+                                                          CommandParameter="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+                                            </ContextMenu>
+                                        </Border.ContextMenu>
                                         <DockPanel LastChildFill="True">
                                             <Border DockPanel.Dock="Right" x:Name="GPill" Background="#EEF2F7" CornerRadius="9"
                                                     Padding="9,2" Margin="10,0,2,0" VerticalAlignment="Center">
                                                 <TextBlock Text="{Binding Summary}" Foreground="#64748B" FontSize="11" />
                                             </Border>
-                                            <!-- 自定义图标(有则显示图片,否则显示文件夹字形) -->
+                                            <!-- 自定义图标(有则显示图片,否则显示文件夹字形);用绑定驱动可见性,避免本地值压过触发器 -->
                                             <Image x:Name="GImg" Width="17" Height="17" Margin="0,0,8,0" VerticalAlignment="Center"
                                                    Source="{Binding IconSource}" RenderOptions.BitmapScalingMode="HighQuality"
-                                                   Visibility="Collapsed" />
+                                                   Visibility="{Binding HasCustomIcon, Converter={StaticResource BoolToVis}}" />
                                             <TextBlock x:Name="GIco" Text="&#xE8B7;" FontFamily="Segoe MDL2 Assets" FontSize="15"
-                                                       Foreground="{Binding ColorBrush}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                                       Foreground="{Binding ColorBrush}" VerticalAlignment="Center" Margin="0,0,8,0"
+                                                       Visibility="{Binding HasCustomIcon, Converter={StaticResource InvBoolToVis}}" />
                                             <TextBlock Text="{Binding Name}" FontWeight="SemiBold" Foreground="#111827"
                                                        VerticalAlignment="Center" />
                                         </DockPanel>
-                                        <Border.Style>
-                                            <Style TargetType="Border">
-                                                <Setter Property="ContextMenu">
-                                                    <Setter.Value>
-                                                        <ContextMenu>
-                                                            <MenuItem Header="新建子分组"
-                                                                      Command="{Binding PlacementTarget.Tag.CreateSubgroupCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
-                                                                      CommandParameter="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
-                                                            <MenuItem Header="重命名"
-                                                                      Command="{Binding PlacementTarget.Tag.RenameGroupCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
-                                                                      CommandParameter="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
-                                                            <MenuItem Header="颜色" Tag="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
-                                                                      SubmenuOpened="GroupColorMenu_SubmenuOpened">
-                                                                <MenuItem Header="(加载…)" />
-                                                            </MenuItem>
-                                                            <MenuItem Header="设置图标" Tag="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
-                                                                      SubmenuOpened="GroupIconMenu_SubmenuOpened">
-                                                                <MenuItem Header="(加载…)" />
-                                                            </MenuItem>
-                                                            <MenuItem Header="删除分组"
-                                                                      Command="{Binding PlacementTarget.Tag.DeleteGroupCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
-                                                                      CommandParameter="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
-                                                        </ContextMenu>
-                                                    </Setter.Value>
-                                                </Setter>
-                                                <Style.Triggers>
-                                                    <!-- 未分组伪节点:无右键菜单 -->
-                                                    <DataTrigger Binding="{Binding IsUngrouped}" Value="True">
-                                                        <Setter Property="ContextMenu" Value="{x:Null}" />
-                                                    </DataTrigger>
-                                                </Style.Triggers>
-                                            </Style>
-                                        </Border.Style>
                                     </Border>
                                     <HierarchicalDataTemplate.Triggers>
-                                        <!-- 有自定义图标:显示图片,隐藏文件夹字形 -->
-                                        <DataTrigger Binding="{Binding HasCustomIcon}" Value="True">
-                                            <Setter TargetName="GImg" Property="Visibility" Value="Visible" />
-                                            <Setter TargetName="GIco" Property="Visibility" Value="Collapsed" />
-                                        </DataTrigger>
                                         <!-- 子分组:更浅背景、稍小图标,视觉上作为二级 -->
                                         <DataTrigger Binding="{Binding IsSubgroup}" Value="True">
                                             <Setter TargetName="GBar" Property="Background" Value="#FBFCFE" />
@@ -1102,17 +1087,21 @@
                                             </StackPanel>
                                         </DockPanel>
                                         <Border.ContextMenu>
-                                            <ContextMenu>
+                                            <ContextMenu Opened="OpenLocationMenu_Opened">
                                                 <MenuItem Header="打开程序"
                                                           Command="{Binding PlacementTarget.Tag.LaunchExistingCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
                                                           CommandParameter="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
                                                 <MenuItem Header="详情"
                                                           Command="{Binding PlacementTarget.Tag.ShowDetailsCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
                                                           CommandParameter="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
-                                                <MenuItem Header="打开文件位置"
-                                                          Command="{Binding PlacementTarget.Tag.OpenFolderCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
+                                                <MenuItem Header="打开文件位置" Tag="openloc" />
+                                                <MenuItem Header="重命名"
+                                                          Command="{Binding PlacementTarget.Tag.RenameAppCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
                                                           CommandParameter="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
                                                 <Separator />
+                                                <MenuItem Header="附件" SubmenuOpened="TreeAttachmentsMenu_SubmenuOpened">
+                                                    <MenuItem Header="(加载…)" />
+                                                </MenuItem>
                                                 <MenuItem Header="所属分组" SubmenuOpened="GroupsMenu_SubmenuOpened">
                                                     <MenuItem Header="(加载…)" />
                                                 </MenuItem>
@@ -1120,6 +1109,9 @@
                                                           Command="{Binding PlacementTarget.Tag.RemoveFromGroupCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
                                                           CommandParameter="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
                                                 <Separator />
+                                                <MenuItem Header="合并到…"
+                                                          Command="{Binding PlacementTarget.Tag.MergeAppCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
+                                                          CommandParameter="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
                                                 <MenuItem Header="加入忽略"
                                                           Command="{Binding PlacementTarget.Tag.AddBlacklistCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
                                                           CommandParameter="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />

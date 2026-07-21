@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Windows;
@@ -19,6 +20,11 @@ public partial class AppDetailsWindow : Window
     private readonly string? _exePath;
 
     public AppDetailsWindow(AppDetails d)
+        : this(d, System.Array.Empty<(long, string, string?)>())
+    {
+    }
+
+    public AppDetailsWindow(AppDetails d, IReadOnlyList<(long ExeId, string ExeName, string? ExePath)> executables)
     {
         InitializeComponent();
 
@@ -35,8 +41,21 @@ public partial class AppDetailsWindow : Window
         var fileExists = !string.IsNullOrWhiteSpace(d.ExePath) && File.Exists(d.ExePath);
         OpenFolderButton.IsEnabled = fileExists;
 
-        AddRow("可执行文件", d.ExeName);
-        AddRow("完整路径", d.ExePath is null ? null : (fileExists ? d.ExePath : d.ExePath + "  (文件不存在)"));
+        // 合并后一个应用可能含多个可执行文件:优先展示全部,便于确认合并结果。
+        if (executables.Count > 1)
+        {
+            AddRow("可执行文件", $"共 {executables.Count} 个(已合并)");
+            foreach (var (_, exeName, exePath) in executables)
+            {
+                var exists = !string.IsNullOrWhiteSpace(exePath) && File.Exists(exePath);
+                AddRow("· " + exeName, exePath is null ? null : (exists ? exePath : exePath + "  (文件不存在)"));
+            }
+        }
+        else
+        {
+            AddRow("可执行文件", d.ExeName);
+            AddRow("完整路径", d.ExePath is null ? null : (fileExists ? d.ExePath : d.ExePath + "  (文件不存在)"));
+        }
         AddRow("产品名", d.ProductName);
         AddRow("公司", d.Company);
         AddRow("文件描述", d.FileDescription);

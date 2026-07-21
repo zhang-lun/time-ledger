@@ -698,6 +698,107 @@ public sealed class TrackingRepository
     }
 
     /// <summary>
+    /// 把源应用合并进目标应用:源的全部 executable 改挂到目标 app,附件/分组关系转移(去重),
+    /// 再删除已清空的源 app。历史 usage_segment 仍挂在各自 executable 上,聚合时自动并入目标应用。
+    /// 单事务、幂等。合并后统一使用目标应用的关注状态/名称/图标/附件/分组。
+    /// 注意:同时打开被合并的多个 exe 仍会各自计时(可接受,场景少见)。
+    /// </summary>
+    public void MergeApps(long sourceAppId, long targetAppId)
+    {
+        if (sourceAppId == targetAppId) return;
+        using var conn = _db.OpenConnection();
+        using var tx = conn.BeginTransaction();
+
+        // 1) 源的 executable 改挂目标 app。
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = "UPDATE executable SET app_id = $t WHERE app_id = $s;";
+            cmd.Parameters.AddWithValue("$t", targetAppId);
+            cmd.Parameters.AddWithValue("$s", sourceAppId);
+            cmd.ExecuteNonQuery();
+        }
+
+        // 2) 分组成员:源的分组关系并入目标(INSERT OR IGNORE 去重),再删源的。
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT OR IGNORE INTO app_group_member(group_id, app_id)
+                SELECT group_id, $t FROM app_group_member WHERE app_id = $s;
+                DELETE FROM app_group_member WHERE app_id = $s;
+                """;
+            cmd.Parameters.AddWithValue("$t", targetAppId);
+            cmd.Parameters.AddWithValue("$s", sourceAppId);
+            cmd.ExecuteNonQuery();
+        }
+
+        // 3) 附件:转移到目标 app(接到末尾)。
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                UPDATE app_attachment
+                SET    app_id = $t,
+                       sort_order = sort_order + COALESCE((SELECT MAX(sort_order) FROM app_attachment WHERE app_id = $t), -1) + 1
+                WHERE  app_id = $s;
+                """;
+            cmd.Parameters.AddWithValue("$t", targetAppId);
+            cmd.Parameters.AddWithValue("$s", sourceAppId);
+            cmd.ExecuteNonQuery();
+        }
+
+        // 4) 删除已清空的源 app。
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = "DELETE FROM app WHERE id = $s;";
+            cmd.Parameters.AddWithValue("$s", sourceAppId);
+            cmd.ExecuteNonQuery();
+        }
+
+        tx.Commit();
+    }
+
+    /// <summary>
+    /// 可作为合并目标的应用列表(仅「关注」应用,排除给定应用自身),按显示名排序。
+    /// 供「合并到…」选择框使用。
+    /// </summary>
+    public IReadOnlyList<(long AppId, string DisplayName, string? ExePath)> GetMergeTargets(long excludeAppId)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT a.id, a.display_name, MAX(e.exe_path)
+            FROM   app a
+            LEFT JOIN executable e ON e.app_id = a.id
+            WHERE  a.id <> $ex AND a.track_mode = 'ALWAYS'
+            GROUP  BY a.id
+            ORDER  BY a.display_name;
+            """;
+        cmd.Parameters.AddWithValue("$ex", excludeAppId);
+        var list = new List<(long, string, string?)>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            list.Add((reader.GetInt64(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetString(2)));
+        return list;
+    }
+
+    /// <summary>取某应用名下所有可执行文件(合并后可能多个),按 id 排序。供「打开文件位置」选择与详情展示。</summary>
+    public IReadOnlyList<(long ExeId, string ExeName, string? ExePath)> GetExecutablesForApp(long appId)
+    {
+        using var conn = _db.OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT id, exe_name, exe_path FROM executable WHERE app_id = $app ORDER BY id;";
+        cmd.Parameters.AddWithValue("$app", appId);
+        var list = new List<(long, string, string?)>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+            list.Add((reader.GetInt64(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetString(2)));
+        return list;
+    }
+
+    /// <summary>
     /// 改绑某个应用的可执行文件路径(MOD 换目录后手动修正):
     /// 更新代表性 executable 的路径、文件名、指纹及版本元数据,保留 executable_id 不变以
     /// 沿用全部历史统计。指纹与新路径绑定,后续采集/启动均按新路径识别为同一应用。

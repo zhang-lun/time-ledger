@@ -224,6 +224,101 @@ public partial class MainWindow : Window
         BuildAttachmentsSubmenu(menu, row, vm);
     }
 
+    /// <summary>分组树里应用行的「附件」子菜单:从右键菜单的 PlacementTarget 取该行,复用同一套附件子菜单构建。</summary>
+    private void TreeAttachmentsMenu_SubmenuOpened(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.MenuItem menu || DataContext is not MainViewModel vm) return;
+        var cm = FindParentContextMenu(menu);
+        var row = (cm?.PlacementTarget as FrameworkElement)?.DataContext as WhitelistRowVm;
+        if (row is null) { menu.Items.Clear(); return; }
+        BuildAttachmentsSubmenu(menu, row, vm);
+    }
+
+    /// <summary>右键菜单弹出时配置「打开文件位置」项:单 exe 直接点击打开;多 exe 展开子菜单(显示带公共前缀省略的全路径)。</summary>
+    private void OpenLocationMenu_Opened(object sender, RoutedEventArgs e)
+    {
+        if (sender is not ContextMenu cm || DataContext is not MainViewModel vm) return;
+        // 找到标记为 openloc 的「打开文件位置」项。
+        var item = cm.Items.OfType<System.Windows.Controls.MenuItem>()
+                     .FirstOrDefault(m => (m.Tag as string) == "openloc");
+        if (item is null) return;
+
+        // 解析选中行:关注页从 DataGrid.SelectedItem,分组树从 PlacementTarget.DataContext。
+        var row = (cm.PlacementTarget as DataGrid)?.SelectedItem as WhitelistRowVm
+                  ?? (cm.PlacementTarget as FrameworkElement)?.DataContext as WhitelistRowVm;
+
+        item.Items.Clear();
+        item.Click -= OpenLocationSingle_Click;   // 清掉上次的单 exe 直开处理
+        if (row is null) { item.IsEnabled = false; return; }
+        item.IsEnabled = true;
+
+        var exes = vm.GetExecutablesForApp(row.AppId);
+        if (exes.Count <= 1)
+        {
+            // 单个(或无):像旧版一样,点父项直接打开;无子菜单。
+            item.Tag = "openloc";
+            item.DataContext = row;               // 供 Click 取路径
+            item.Click += OpenLocationSingle_Click;
+            return;
+        }
+
+        // 多个:构建子菜单,显示带公共前缀省略的全路径,突出不同部分。
+        var paths = exes.Select(x => x.ExePath).ToList();
+        var commonLen = CommonPrefixLength(paths);
+        foreach (var (_, exeName, exePath) in exes)
+        {
+            var exists = !string.IsNullOrWhiteSpace(exePath) && System.IO.File.Exists(exePath);
+            var shown = ShortenPath(exePath, commonLen);
+            var sub = new System.Windows.Controls.MenuItem
+            {
+                Header = exists ? shown : $"{shown}(文件不存在)",
+                IsEnabled = exists,
+                ToolTip = exePath,
+                Icon = new System.Windows.Controls.Image
+                {
+                    Width = 16, Height = 16,
+                    Source = IconLoader.LoadForApp(row.AppId, exePath),
+                },
+            };
+            var path = exePath;
+            sub.Click += (_, _) => vm.OpenExeLocation(path);
+            item.Items.Add(sub);
+        }
+    }
+
+    private void OpenLocationSingle_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is System.Windows.Controls.MenuItem { DataContext: WhitelistRowVm row } && DataContext is MainViewModel vm)
+            vm.OpenExeLocation(row.ExePath);
+    }
+
+    /// <summary>求多个路径的公共前缀长度(按目录分隔对齐,避免切断文件名)。</summary>
+    private static int CommonPrefixLength(IReadOnlyList<string?> paths)
+    {
+        var valid = paths.Where(p => !string.IsNullOrEmpty(p)).Cast<string>().ToList();
+        if (valid.Count < 2) return 0;
+        var first = valid[0];
+        int len = first.Length;
+        foreach (var p in valid.Skip(1))
+        {
+            int i = 0;
+            while (i < len && i < p.Length && char.ToLowerInvariant(first[i]) == char.ToLowerInvariant(p[i])) i++;
+            len = i;
+        }
+        // 回退到最后一个分隔符,保证从完整目录段开始。
+        var prefix = first[..len];
+        var lastSep = prefix.LastIndexOfAny(new[] { '\\', '/' });
+        return lastSep >= 0 ? lastSep + 1 : 0;
+    }
+
+    /// <summary>把路径去掉公共前缀,前面加「…\」表示省略;过长仍保留尾部关键部分。</summary>
+    private static string ShortenPath(string? path, int commonLen)
+    {
+        if (string.IsNullOrEmpty(path)) return "(无路径)";
+        if (commonLen <= 0 || commonLen >= path.Length) return path;
+        return "…\\" + path[commonLen..];
+    }
+
     /// <summary>悬停「所属分组」时构建勾选子菜单:列出全部分组(含子分组,缩进显示),勾选态=该应用是否在该组;末尾「新建分组并加入…」。</summary>
     private void GroupsMenu_SubmenuOpened(object sender, RoutedEventArgs e)
     {
@@ -278,6 +373,21 @@ public partial class MainWindow : Window
         for (var d = item; d is not null; d = LogicalTreeHelper.GetParent(d) ?? VisualTreeHelper.GetParent(d))
             if (d is ContextMenu cm) return cm;
         return null;
+    }
+
+    /// <summary>从子菜单项稳健地取所属分组节点:优先该项 Tag,退化到所属 ContextMenu 的 PlacementTarget。</summary>
+    private static ViewModels.GroupTreeNodeVm? ResolveGroupNode(System.Windows.Controls.MenuItem menu)
+    {
+        if (menu.Tag is ViewModels.GroupTreeNodeVm tagged) return tagged;
+        var cm = FindParentContextMenu(menu);
+        return (cm?.PlacementTarget as FrameworkElement)?.DataContext as ViewModels.GroupTreeNodeVm;
+    }
+
+    /// <summary>右键分组节点:未分组伪节点不弹菜单。</summary>
+    private void GroupNode_ContextMenuOpening(object sender, System.Windows.Controls.ContextMenuEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is ViewModels.GroupTreeNodeVm { IsUngrouped: true })
+            e.Handled = true;   // 取消菜单
     }
 
     private void BuildAttachmentsSubmenu(System.Windows.Controls.MenuItem menu, WhitelistRowVm row, MainViewModel vm)
@@ -341,7 +451,7 @@ public partial class MainWindow : Window
     private void GroupColorMenu_SubmenuOpened(object sender, RoutedEventArgs e)
     {
         if (sender is not System.Windows.Controls.MenuItem menu || DataContext is not MainViewModel vm) return;
-        if (menu.Tag is not ViewModels.GroupTreeNodeVm { IsRealGroup: true } node) { menu.Items.Clear(); return; }
+        if (ResolveGroupNode(menu) is not { IsRealGroup: true } node) { menu.Items.Clear(); return; }
 
         menu.Items.Clear();
         foreach (var (name, hex) in vm.GroupColorChoices)
@@ -363,26 +473,32 @@ public partial class MainWindow : Window
     private void GroupIconMenu_SubmenuOpened(object sender, RoutedEventArgs e)
     {
         if (sender is not System.Windows.Controls.MenuItem menu || DataContext is not MainViewModel vm) return;
-        if (menu.Tag is not ViewModels.GroupTreeNodeVm { IsRealGroup: true } node) { menu.Items.Clear(); return; }
+        if (ResolveGroupNode(menu) is not { IsRealGroup: true } node) { menu.Items.Clear(); return; }
         var groupId = node.Id;
 
         menu.Items.Clear();
 
-        // 用组内应用图标(直接成员)。
+        // 用组内应用图标(直接成员):扁平列出每个应用(带图标预览),点一下即生效;
+        // 不用嵌套子菜单——动态构建的嵌套子菜单在部分环境下点击父项会误关整个弹出框。
         var members = vm.GetGroupMemberApps(groupId);
-        if (members.Count > 0)
+        foreach (var (appId, displayName, exePath) in members)
         {
-            var useApp = new System.Windows.Controls.MenuItem { Header = "用应用图标" };
-            foreach (var (appId, displayName) in members)
+            var mi = new System.Windows.Controls.MenuItem
             {
-                var mi = new System.Windows.Controls.MenuItem { Header = displayName };
-                var aId = appId;
-                mi.Click += (_, _) => vm.SetGroupIconFromApp(groupId, aId);
-                useApp.Items.Add(mi);
-            }
-            menu.Items.Add(useApp);
+                Header = $"用「{displayName}」的图标",
+                Icon = new System.Windows.Controls.Image
+                {
+                    Width = 16, Height = 16,
+                    Source = IconLoader.LoadForApp(appId, exePath),
+                },
+            };
+            var aId = appId;
+            var aPath = exePath;
+            mi.Click += (_, _) => vm.SetGroupIconFromApp(groupId, aId, aPath);
+            menu.Items.Add(mi);
         }
 
+        if (members.Count > 0) menu.Items.Add(new Separator());
         menu.Items.Add(MakeMenuItem("选择图标文件…", () => vm.SetGroupIconFromFile(groupId)));
         if (node.HasCustomIcon)
         {
